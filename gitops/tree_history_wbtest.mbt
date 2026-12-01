@@ -64,6 +64,17 @@ async test "tree history uses literal paths in the pinned commit" {
     assert_eq(current_history.map(commit => commit.unwrap().hash), [
       base, base, base, base,
     ])
+    let merged_tree = make_tree(old_blob, new_blob)
+    let side = make_commit(merged_tree, base, "Update another file on a branch")
+    let merge = merge_git(git_dir, [
+        "commit-tree", merged_tree, "-p", nested, "-p", side, "-m", "Merge side",
+      ])
+      .trim()
+      .to_owned()
+    let merged_history = history.latest(git_dir, merge, "", entries)
+    assert_eq(merged_history.map(commit => commit.unwrap().hash), [
+      base, base, side, base,
+    ])
   })
 }
 
@@ -87,9 +98,56 @@ async test "tree history times out while waiting for application slots" {
     }
     let commits = history.latest(git_dir, sha, "", entries)
     assert_eq(commits.map(commit => commit.unwrap().hash), [sha, sha])
+    for _ in 0..<4 {
+      assert_true(history.slots.try_acquire())
+    }
+    assert_eq(
+      history
+      .latest(git_dir, sha, "", entries)
+      .map(commit => commit.unwrap().hash),
+      [sha, sha],
+    )
+    for _ in 0..<4 {
+      history.slots.release()
+    }
     let date = commits[0].unwrap().date
     assert_true(
       date == "2024-01-02T12:00:00Z" || date == "2024-01-02T12:00:00+00:00",
+    )
+  })
+}
+
+///|
+async test "tree history batches a wide directory across recent commits" {
+  @test_support.with_git_test_repo((_, git_dir) => {
+    let blob = run_git(git_dir, ["rev-parse", "HEAD:README.md"])
+      .trim()
+      .to_owned()
+    let files = StringBuilder()
+    for index in 0..<3000 {
+      files.write_string(
+        "100644 blob " + blob + "\tfile-" + index.to_string() + "\n",
+      )
+    }
+    let tree = merge_git(git_dir, ["mktree"], input=files.to_string())
+      .trim()
+      .to_owned()
+    let introduced = merge_git(git_dir, [
+        "commit-tree", tree, "-p", "HEAD", "-m", "Wide directory",
+      ])
+      .trim()
+      .to_owned()
+    let sha = merge_git(git_dir, [
+        "commit-tree", tree, "-p", introduced, "-m", "Checkpoint",
+      ])
+      .trim()
+      .to_owned()
+    let entries = list_tree(git_dir, sha, "")
+    let history = TreeHistory::new()
+    let commits = history.latest(git_dir, sha, "", entries)
+    assert_eq(commits.length(), 3000)
+    assert_true(
+      commits.all(item => item is Some(commit) && commit.hash == introduced),
     )
   })
 }
