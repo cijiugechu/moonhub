@@ -268,6 +268,8 @@ pub async fn rerun_run(
   repo : @domain.RepoId,
   number : Int64,
   failed_only~ : Bool = false,
+  expected_mr~ : Int64? = None,
+  use_saved_runner~ : Bool = false,
 ) -> @runtime.Run {
   let scope = @runtime.require_run_author(pool, actor, repo)
   let previous = @runtime.get_run(pool, actor, repo, number)
@@ -296,12 +298,23 @@ pub async fn rerun_run(
               merge_check_id,
               previous.number,
               failed_only,
+              from_merge_request=expected_mr is Some(_),
             ),
+          )
+        }
+        if expected_mr is Some(number) && mr_number != Some(number) {
+          raise @domain.BadRequest(
+            message="Run does not belong to this merge request.",
           )
         }
         (merge_check_id, mr_number)
       })
     })
+    guard !use_saved_runner || (merge_check_id != 0L && !failed_only) else {
+      raise @domain.BadRequest(
+        message="Using a saved runner image requires a full merge request check rerun.",
+      )
+    }
     if mr_number is Some(number) {
       validate_merge_check_rerun_refs(pool, scope, git_dir, number)
     }
@@ -342,8 +355,22 @@ pub async fn rerun_run(
                 merge_check_id,
                 previous.number,
                 failed_only,
+                from_merge_request=expected_mr is Some(_),
               ),
             )
+          }
+          if use_saved_runner {
+            match @runtime.rerun_environment_change(tx, previous.id) {
+              @runtime.Changed | @runtime.MayChange => ()
+              @runtime.SavedUnavailable =>
+                raise @domain.BadRequest(
+                  message="A saved runner image is no longer available. Rerun this check with the current runner configuration.",
+                )
+              @runtime.Unchanged =>
+                raise @domain.BadRequest(
+                  message="There is no different saved runner environment to replay. Rerun this check with the current runner configuration.",
+                )
+            }
           }
           let rerun = insert_run_snapshot(
             tx,
@@ -362,13 +389,16 @@ pub async fn rerun_run(
             cache_scope_source=previous.id,
             capture_variables=false,
             failed_only~,
+            use_saved_runner~,
           )
-          ignore(
-            tx.execute(
-              "INSERT INTO pipeline_job_environment(job_id,environment_json) SELECT current.id,pinned.environment_json FROM pipeline_job current JOIN pipeline_job old ON old.job_key=current.job_key JOIN pipeline_job_environment pinned ON pinned.job_id=old.id WHERE current.run_id=? AND old.run_id=?",
-              params=[rerun.id, previous.id],
-            ),
-          )
+          if merge_check_id == 0L {
+            ignore(
+              tx.execute(
+                "INSERT INTO pipeline_job_environment(job_id,environment_json) SELECT current.id,pinned.environment_json FROM pipeline_job current JOIN pipeline_job old ON old.job_key=current.job_key JOIN pipeline_job_environment pinned ON pinned.job_id=old.id WHERE current.run_id=? AND old.run_id=?",
+                params=[rerun.id, previous.id],
+              ),
+            )
+          }
           rerun
         },
         immediate=true,

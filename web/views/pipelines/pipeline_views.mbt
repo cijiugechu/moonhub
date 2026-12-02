@@ -488,6 +488,7 @@ fn render_pipeline_detail(
   attempts~ : Array[@runtime.Run] = [],
   environments~ : Map[String, @environment.Definition] = Map([]),
   rerun_error~ : String? = None,
+  rerun_change~ : @runtime.RerunEnvironmentChange? = None,
 ) -> @moonback.Html {
   let base = @web_ui.repo_link(scope.repo) +
     "/pipelines/" +
@@ -533,17 +534,36 @@ fn render_pipeline_detail(
           b <+ " hidden"
         }
         b <+
-          "><input type=\"hidden\" name=\"csrf_token\" value=\"\{csrf}\"><button type=\"submit\">Rerun snapshot</button>"
+          "><input type=\"hidden\" name=\"csrf_token\" value=\"\{csrf}\"><button type=\"submit\">\{if merge is Some(_) { "Rerun check" } else { "Rerun snapshot" }}</button>"
         if merge is None ||
           !attempts.any(attempt => attempt.run_attempt > run.run_attempt) {
           b <+
             "<button type=\"submit\" name=\"failed_only\" value=\"true\">Rerun failed jobs</button>"
         }
+        if rerun_change is Some(@runtime.Changed | @runtime.MayChange) {
+          b <+
+            "<details><summary>Rerun options</summary><button class=\"secondary-button\" type=\"submit\" name=\"use_saved_runner\" value=\"true\">Rerun with saved runner images</button></details>"
+        }
         b <+ "</form>"
         b <+ "</div>"
       }
+      if merge is Some(_) {
+        b <+
+          "<p class=\"muted\">Reruns use the saved pull request revision and the current runner configuration.</p>"
+        match rerun_change {
+          Some(@runtime.MayChange) =>
+            b <+
+              "<p class=\"muted\">The runner environment may change on rerun.</p>"
+          Some(@runtime.SavedUnavailable) =>
+            b <+ "<p class=\"muted\">A saved runner image is unavailable.</p>"
+          _ => ()
+        }
+      } else {
+        b <+
+          "<p class=\"muted\">Rerun snapshot executes this saved revision. <a href=\"\{@web_ui.repo_link(scope.repo)}/pipelines/new?branch=\{@web_context.url_escape_path(run.source_branch)}&amp;workflow=\{@web_context.url_escape_path(run.workflow_path)}\">Run latest branch revision</a></p>"
+      }
       b <+
-        "<p class=\"muted\">Rerun snapshot executes this saved revision. <a href=\"\{@web_ui.repo_link(scope.repo)}/pipelines/new?branch=\{@web_context.url_escape_path(run.source_branch)}&amp;workflow=\{@web_context.url_escape_path(run.workflow_path)}\">Run latest branch revision</a></p><div class=\"pipeline-workspace\"><nav class=\"job-navigation\" aria-label=\"Workflow jobs\"><h2>Jobs</h2>"
+        "<div class=\"pipeline-workspace\"><nav class=\"job-navigation\" aria-label=\"Workflow jobs\"><h2>Jobs</h2>"
       for page in jobs {
         let state = pipeline_job_state(page.job.state)
         let conclusion = pipeline_conclusion(page.job.conclusion)

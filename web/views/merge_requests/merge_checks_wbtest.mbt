@@ -32,7 +32,7 @@ async test "MR workflow settings and execution approval require current authoriz
     let csrf = @web_testkit.extract_attr(
       page, "name=\"csrf_token\"", "value=\"",
     )
-    let fields = "branch=master&approvals=0&allow_self_approval=on&checks=.github%2Fworkflows%2Fbuild.yml"
+    let fields = "branch=master&approvals=0&allow_self_approval=on&checks=.github%2Fworkflows%2Fbuild.yml%3A%3Acheck%3A%3Acoverage"
     assert_eq(
       @web_testkit.http_post_path_with_cookie(port, settings, fields, alice).0.code,
       403,
@@ -47,7 +47,7 @@ async test "MR workflow settings and execution approval require current authoriz
       303,
     )
     assert_eq(@collaboration.required_merge_checks(pool, scope, "master"), [
-      ".github/workflows/build.yml",
+      ".github/workflows/build.yml::check::coverage",
     ])
     let rules = @collaboration.branch_rules(pool, scope)
     assert_eq(rules.length(), 1)
@@ -56,7 +56,9 @@ async test "MR workflow settings and execution approval require current authoriz
       port, settings, alice,
     )
     assert_true(saved.contains("Edit rule"))
-    assert_true(saved.contains(".github/workflows/build.yml</textarea>"))
+    assert_true(
+      saved.contains(".github/workflows/build.yml::check::coverage</textarea>"),
+    )
     let (_, create_page) = @web_testkit.http_get_path_with_cookie(
       port, "/alice/demo/merge-requests/new", bob,
     )
@@ -147,6 +149,106 @@ async test "MR workflow settings and execution approval require current authoriz
       ).0.code,
       303,
     )
+    let rerun_path = run_url + "/rerun-for-mr"
+    let rerun_label = ">Rerun check</button>"
+    let saved_label = ">Rerun with saved runner images</button>"
+    let (_, cancelled) = @web_testkit.http_get_path_with_cookie(
+      port, detail, alice,
+    )
+    assert_true(cancelled.contains(rerun_label))
+    assert_false(cancelled.contains(saved_label))
+    assert_true(cancelled.contains("action=\"\{rerun_path}\""))
+
+    pool.with_client(client => {
+      ignore(
+        client.execute(
+          "UPDATE pipeline_run SET conclusion='success' WHERE number=1",
+        ),
+      )
+      ignore(
+        client.execute(
+          "INSERT INTO pipeline_job_environment(job_id,environment_json) SELECT id,? FROM pipeline_job WHERE job_key='build'",
+          params=[
+            "{\"name\":\"old\",\"image\":\"old\",\"selector\":\"ubuntu-24.04\",\"architecture\":\"x64\",\"labels\":[]}",
+          ],
+        ),
+      )
+    })
+    let (_, missing_image) = @web_testkit.http_get_path_with_cookie(
+      port, detail, alice,
+    )
+    assert_true(missing_image.contains(rerun_label))
+    assert_false(missing_image.contains(saved_label))
+    assert_true(missing_image.contains("A saved runner image is unavailable."))
+    assert_true(
+      missing_image.contains(
+        "Required result is missing: .github/workflows/build.yml :: check :: coverage",
+      ),
+    )
+
+    let coordinator = @runtime.Coordinator::new(pool)
+    let provider = coordinator.create_provider(
+      @identity.active_user_by_name(pool, "admin"),
+      "docker",
+      "a".repeat(64),
+      ["self-hosted", "linux"],
+      [repo],
+    )
+    pool.with_client(client => {
+      for (name, default_image) in [("old", 0L), ("new", 1L)] {
+        ignore(
+          client.execute(
+            "INSERT INTO pipeline_provider_environment(provider_id,name,environment_json,labels_json,is_default) VALUES(?,?,json_object('image',?,'selector','ubuntu-24.04','architecture','x64'),'[]',?)",
+            params=[provider.id, name, name, default_image],
+          ),
+        )
+      }
+    })
+    let (_, with_options) = @web_testkit.http_get_path_with_cookie(
+      port, detail, alice,
+    )
+    assert_true(with_options.contains("<summary>Rerun options</summary>"))
+    assert_true(with_options.contains(saved_label))
+    let (_, member_options) = @web_testkit.http_get_path_with_cookie(
+      port, detail, bob,
+    )
+    assert_false(member_options.contains(rerun_label))
+    assert_false(member_options.contains(saved_label))
+    assert_eq(
+      @web_testkit.http_post_path_with_cookie(
+        port, rerun_path, "merge_request=1", alice,
+      ).0.code,
+      403,
+    )
+    assert_eq(
+      @web_testkit.http_post_path_with_cookie(
+        port,
+        rerun_path,
+        "csrf_token=\{manager_csrf}&merge_request=1",
+        alice,
+      ).0.code,
+      303,
+    )
+    let (_, latest) = @web_testkit.http_get_path_with_cookie(
+      port, detail, alice,
+    )
+    assert_true(latest.contains("/alice/demo/pipelines/2"))
+    let second_run_url = "/alice/demo/pipelines/2"
+    let (_, next_page) = @web_testkit.http_get_path_with_cookie(
+      port, second_run_url, alice,
+    )
+    let next_csrf = @web_testkit.extract_attr(
+      next_page, "name=\"csrf_token\"", "value=\"",
+    )
+    assert_eq(
+      @web_testkit.http_post_path_with_cookie(
+        port,
+        second_run_url + "/cancel",
+        "csrf_token=" + next_csrf,
+        alice,
+      ).0.code,
+      303,
+    )
     let previous_sha = @gitops.branch_sha(dir, "feature")
     ignore(@gitops.merge_git(dir, ["update-ref", "-d", "refs/heads/feature"]))
     let (missing_response, missing_body) = @web_testkit.http_post_path_with_cookie(
@@ -212,7 +314,7 @@ async test "MR workflow settings and execution approval require current authoriz
       400,
     )
     assert_eq(@collaboration.required_merge_checks(pool, scope, "master"), [
-      ".github/workflows/build.yml",
+      ".github/workflows/build.yml::check::coverage",
     ])
   })
 }

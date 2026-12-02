@@ -352,6 +352,7 @@ fn require_rerunnable_merge_check(
   check_id : Int64,
   previous_number : Int64,
   failed_only : Bool,
+  from_merge_request~ : Bool = false,
 ) -> Int64 raise {
   let query =
     #|SELECT m.number, m.status, m.draft, c.run_number, p.status AS run_status,
@@ -394,9 +395,14 @@ fn require_rerunnable_merge_check(
       message="A newer attempt of this check is queued or running. Wait for it to finish, then retry.",
     )
   }
-  guard !failed_only || (row.get_name("run_number") : Int64) == previous_number else {
+  guard !(failed_only || from_merge_request) ||
+    (row.get_name("run_number") : Int64) == previous_number else {
     raise @domain.BadRequest(
-      message="Rerun failed jobs from the latest attempt, or choose Rerun snapshot on this attempt.",
+      message=if from_merge_request {
+        "This check has a newer attempt. Refresh the pull request and rerun the current check."
+      } else {
+        "Rerun failed jobs from the latest attempt, or rerun the full check on this attempt."
+      },
     )
   }
   row.get_name("number")
