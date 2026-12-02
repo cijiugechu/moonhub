@@ -134,14 +134,51 @@ async test "MR workflow settings and execution approval require current authoriz
     )
     assert_true(run_page.contains("Pull request !1, version 1"))
     assert_true(run_page.contains("/alice/demo/merge-requests/1?version=1"))
-    ignore(
-      @test_support.merge_test_commit(
-        dir,
-        "feature",
-        @gitops.branch_sha(dir, "feature"),
-        "new version\n",
-        preserve_files=true,
-      ),
+    let run_url = "/alice/demo/pipelines/1"
+    let run_csrf = @web_testkit.extract_attr(
+      run_page, "name=\"csrf_token\"", "value=\"",
+    )
+    assert_eq(
+      @web_testkit.http_post_path_with_cookie(
+        port,
+        run_url + "/cancel",
+        "csrf_token=" + run_csrf,
+        alice,
+      ).0.code,
+      303,
+    )
+    let previous_sha = @gitops.branch_sha(dir, "feature")
+    ignore(@gitops.merge_git(dir, ["update-ref", "-d", "refs/heads/feature"]))
+    let (missing_response, missing_body) = @web_testkit.http_post_path_with_cookie(
+      port,
+      run_url + "/rerun",
+      "csrf_token=" + run_csrf,
+      alice,
+    )
+    assert_eq(missing_response.code, 400)
+    assert_true(missing_body.contains("data-run-url=\"\{run_url}\""))
+    assert_true(
+      missing_body.contains("The source or target branch is unavailable."),
+    )
+    let _ = @test_support.merge_test_commit(
+      dir,
+      "feature",
+      previous_sha,
+      "new version\n",
+      preserve_files=true,
+    )
+    let (rerun_response, rerun_body) = @web_testkit.http_post_path_with_cookie(
+      port,
+      run_url + "/rerun",
+      "csrf_token=" + run_csrf,
+      alice,
+    )
+    assert_eq(rerun_response.code, 400)
+    assert_true(rerun_body.contains("data-run-url=\"\{run_url}\""))
+    assert_true(rerun_body.contains("role=\"alert\""))
+    assert_true(rerun_body.contains("The source or target branch changed."))
+    assert_true(
+      rerun_body.contains("href=\"\{detail}\">View current pull request"),
     )
     assert_eq(
       @web_testkit.http_post_path_with_cookie(
