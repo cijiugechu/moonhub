@@ -41,19 +41,7 @@ pub async fn Blob::preview(
   line_limit : Int32,
 ) -> String? {
   guard self.size <= byte_limit.to_int64() else { return None }
-  let bytes = @async.with_timeout(5000, () => {
-    bounded_process(
-      "git",
-      git_args(
-        self.git_dir,
-        ["cat-file", "blob", self.object_id],
-        object_mode=RawObjects,
-      ),
-      "",
-      byte_limit,
-    )
-  })
-  decode_blob_preview(bytes, Some(line_limit))
+  decode_blob_preview(self.read_bytes(byte_limit), Some(line_limit))
 }
 
 ///|
@@ -73,6 +61,22 @@ fn decode_blob_preview(bytes : Bytes, line_limit : Int32?) -> String? {
   Some(@utf8.decode(bytes)) catch {
     @utf8.Malformed(_) => None
   }
+}
+
+///|
+pub async fn Blob::read_bytes(self : Blob, byte_limit : Int32) -> Bytes {
+  @async.with_timeout(5000, () => {
+    bounded_process(
+      "git",
+      git_args(
+        self.git_dir,
+        ["cat-file", "blob", self.object_id],
+        object_mode=RawObjects,
+      ),
+      "",
+      byte_limit,
+    )
+  })
 }
 
 ///|
