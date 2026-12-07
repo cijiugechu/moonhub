@@ -93,6 +93,7 @@ async function seed() {
   const admin = db.prepare('SELECT id,password_hash FROM user WHERE name_key=?').get(username);
   const team = db.prepare('SELECT id FROM team WHERE name_key=?').get('moonhub');
   db.prepare('UPDATE user SET display_name=? WHERE id=?').run('Preview administrator', admin.id);
+  db.prepare('INSERT INTO user(name_key,display_name,email,password_hash) VALUES(?,?,?,?)').run('new_member', 'New Member', 'new-member@example.test', admin.password_hash);
   const members = [['alex', 'Alex Chen', 'admin'], ['mina', 'Mina Park', 'member'], ['sam', 'Sam Rivera', 'member']];
   for (const [name, display, role] of members) {
     const user = db.prepare('INSERT INTO user(name_key,display_name,email,password_hash) VALUES(?,?,?,?) RETURNING id').get(name, display, `${name}@example.test`, admin.password_hash);
@@ -143,7 +144,13 @@ async function capture(page, name, viewport) {
   await page.setViewportSize(viewport);
   await page.evaluate(() => document.fonts.ready);
   await page.waitForFunction(() => [...document.querySelectorAll('[data-icon]')]
-    .every(element => getComputedStyle(element, '::before').maskImage !== 'none'));
+    .every(element => {
+      const style = getComputedStyle(element, '::before');
+      if (element.matches('.site-header .breadcrumbs .breadcrumb-separator')) {
+        return style.content === '"/"';
+      }
+      return style.maskImage !== 'none';
+    }));
   const layout = await page.evaluate(() => {
     const width = document.documentElement.clientWidth;
     const clipped = [...document.querySelectorAll('main input, main select, main textarea, main button, main h1, main h2')]
@@ -227,7 +234,7 @@ async function verify(page) {
         name: row.querySelector('.file-link').textContent,
         directory: row.querySelector('[data-icon="folder"]') !== null,
       })));
-      assert.deepEqual(await page.locator('.file-table th').allTextContents(), ['Name', 'Size']);
+      assert.deepEqual(await page.locator('.file-table th').allTextContents(), ['Name', 'Last commit']);
       await page.locator('.file-table th').last().waitFor({ state: 'visible' });
       const directories = entries.filter(entry => entry.directory).map(entry => entry.name).sort();
       const files = entries.filter(entry => !entry.directory).map(entry => entry.name).sort();
@@ -252,22 +259,17 @@ async function verify(page) {
 
   await page.setViewportSize(desktop);
   await page.goto(`${url}/moonhub?tab=invitations&invite=1`);
-  await page.getByLabel('Email', { exact: true }).fill('new-member@example.test');
-  await page.getByLabel('Username', { exact: true }).fill('INVALID');
-  await page.getByLabel('Display name', { exact: true }).fill('New member <Preview>');
+  await page.getByLabel('Email or username', { exact: true }).fill('unknown@example.test');
   await page.getByLabel('Role', { exact: true }).selectOption('admin');
   const invalidResponse = page.waitForResponse(response => response.request().method() === 'POST' && response.url().endsWith('/invitations'));
   await page.getByRole('button', { name: 'Send invite', exact: true }).click();
   assert.equal((await invalidResponse).status(), 400);
   await page.getByRole('alert').waitFor();
-  assert.equal(await page.getByLabel('Email', { exact: true }).inputValue(), 'new-member@example.test');
-  assert.equal(await page.getByLabel('Display name', { exact: true }).inputValue(), 'New member <Preview>');
+  assert.equal(await page.getByLabel('Email or username', { exact: true }).inputValue(), 'unknown@example.test');
   assert.equal(await page.getByLabel('Role', { exact: true }).inputValue(), 'admin');
   await capture(page, 'desktop-invite-validation', desktop);
   await capture(page, 'mobile-invite-validation', mobile);
-  const unique = `guest_${randomBytes(4).toString('hex')}`;
-  await page.getByLabel('Username', { exact: true }).fill(unique);
-  await page.getByLabel('Email', { exact: true }).fill(`${unique}@example.test`);
+  await page.getByLabel('Email or username', { exact: true }).fill('new-member@example.test');
   await page.getByRole('button', { name: 'Send invite', exact: true }).click();
   await page.getByText('Invitation created.', { exact: true }).waitFor();
   assert(await page.locator('.invite-form').evaluate(element => element.hidden));
@@ -340,6 +342,11 @@ async function main() {
   await page.goto(`${url}/-/login`);
   await capture(page, 'desktop-login', { width: 1400, height: 900 });
   await capture(page, 'mobile-login', { width: 390, height: 844 });
+  await page.getByRole('link', { name: 'Create an account', exact: true }).click();
+  await page.waitForURL(`${url}/-/register`);
+  await page.getByLabel('Invitation code', { exact: true }).waitFor();
+  await capture(page, 'desktop-register', { width: 1400, height: 900 });
+  await capture(page, 'mobile-register', { width: 390, height: 844 });
   await login(page);
   if (!reuse) await seedCollaboration(page);
   await verify(page);

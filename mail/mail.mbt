@@ -273,6 +273,23 @@ pub fn claim_next_email(
           #|  )
         ),
       )
+      ignore(
+        tx.execute(
+          (
+            #|UPDATE email_outbox SET body = 'Registration verification code is no longer valid.',
+            #|  status = 'failed', locked_at = NULL, locked_by = NULL
+            #|WHERE template = 'registration_verification' AND status IN ('pending', 'failed')
+            #|  AND body <> 'Registration verification code is no longer valid.'
+            #|  AND NOT EXISTS (
+            #|    SELECT 1 FROM registration_email_verification v
+            #|    JOIN registration_code c ON c.id = v.registration_code_id
+            #|    WHERE v.id = email_outbox.registration_verification_id
+            #|      AND v.expires_at > datetime('now') AND c.expires_at > datetime('now')
+            #|      AND c.redeemed_at IS NULL AND c.revoked_at IS NULL
+            #|  )
+          ),
+        ),
+      )
       // Recheck recipient access, subscription and preference at delivery time.
       // Explicit assignments/review requests bypass a discussion mute.
       ignore(
@@ -312,6 +329,13 @@ pub fn claim_next_email(
           #|  AND ((invitation_id IS NULL AND template <> 'team_invitation') OR EXISTS (
           #|    SELECT 1 FROM invitation WHERE invitation.id = email_outbox.invitation_id
           #|      AND invitation.status = 'sent' AND invitation.expires_at > datetime('now')
+          #|  ))
+          #|  AND (template <> 'registration_verification' OR EXISTS (
+          #|    SELECT 1 FROM registration_email_verification v
+          #|    JOIN registration_code c ON c.id = v.registration_code_id
+          #|    WHERE v.id = email_outbox.registration_verification_id
+          #|      AND v.expires_at > datetime('now') AND c.expires_at > datetime('now')
+          #|      AND c.redeemed_at IS NULL AND c.revoked_at IS NULL
           #|  ))
           #|ORDER BY next_attempt_at, id
           #|LIMIT 1
@@ -446,8 +470,8 @@ pub fn mark_email_delivered(
         #|SET status = 'sent',
         #|    sent_at = datetime('now'),
         #|    provider_message_id = ?,
-        #|    body = CASE WHEN template = 'password_reset'
-        #|      THEN 'Password reset code removed after delivery.' ELSE body END,
+        #|    body = CASE template WHEN 'password_reset' THEN 'Password reset code removed after delivery.'
+        #|      WHEN 'registration_verification' THEN 'Verification code removed after delivery.' ELSE body END,
         #|    locked_at = NULL,
         #|    locked_by = NULL,
         #|    last_error = NULL
