@@ -13,7 +13,7 @@ try {
   fs.copyFileSync(path.join(__dirname, 'resolve-dependencies.cjs'), path.join(root, 'scripts/resolve-dependencies.cjs'));
   fs.mkdirSync(path.join(root, 'bin'));
   fs.copyFileSync(path.join(__dirname, '../deploy/deploy.sh'), path.join(root, 'deploy/deploy.sh'));
-  for (const file of ['recovery.sh', 'recovery.jq', 'base-image.sh', 'base.Dockerfile', 'configure-apt.sh', 'install-moonbit.sh', 'shared-build.sh', 'active-attempts.cjs', 'buildkitd.toml', 'compose.oidc.yaml', 'compose.storage.yaml', 'compose.storage-aws.yaml']) fs.copyFileSync(path.join(__dirname, '../deploy', file), path.join(root, 'deploy', file));
+  for (const file of ['package.json', 'package-lock.json', 'recovery.sh', 'recovery.jq', 'base-image.sh', 'base.Dockerfile', 'configure-apt.sh', 'install-moonbit.sh', 'shared-build.sh', 'active-attempts.cjs', 'buildkitd.toml', 'compose.oidc.yaml', 'compose.storage.yaml', 'compose.storage-aws.yaml']) fs.copyFileSync(path.join(__dirname, '../deploy', file), path.join(root, 'deploy', file));
   for (const file of ['moon.mod', 'moon.pkg', '.dockerignore']) fs.copyFileSync(path.join(__dirname, '..', file), path.join(root, file));
   for (const file of ['package.json', 'package-lock.json']) fs.copyFileSync(path.join(__dirname, '../js', file), path.join(root, 'js', file));
   fs.mkdirSync(path.join(root, 'runner/actions'), { recursive: true });
@@ -318,6 +318,36 @@ try {
   result = run({ TEST_FRESH: '1' }, ['restore', basic, '--project', 'basic', '--http-port', '19003', '--ssh-port', '19004']);
   assert.equal(result.status, 0, result.stderr);
   assert.ok(!result.commands.join('\n').includes('pipeline-docker'), 'basic restore started DinD');
+  const postgresBackupRoot = path.join(root, 'backups/postgres');
+  result = run({
+    TEST_BASIC: '1', TEST_POSTGRES: '1', MOONHUB_ENABLE_PIPELINES: '0',
+    MOONHUB_BACKUP_DIR: postgresBackupRoot,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(!result.commands.some(line => line.startsWith('cp ') && line.includes('moonhub-postgres')));
+  const postgresBackup = path.join(postgresBackupRoot, fs.readdirSync(postgresBackupRoot).find(name => !name.startsWith('.')));
+  const restorePostgres = ['restore', postgresBackup, '--project', 'postgres', '--http-port', '19011', '--ssh-port', '19012'];
+  result = run({ TEST_FRESH: '1' }, restorePostgres);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /--postgres-config-dir/);
+  assert.ok(!result.commands.some(line => line.startsWith('load ') || line.includes(' up ')));
+  const postgresConfig = path.join(postgresBackupRoot, 'postgres-restore');
+  const postgresJson = JSON.stringify({ host: 'postgres-restored', database: 'moonhub', user: 'moonhub' });
+  fs.mkdirSync(postgresConfig);
+  fs.writeFileSync(path.join(postgresConfig, 'postgres.json'), postgresJson);
+  fs.writeFileSync(path.join(postgresConfig, 'root.crt'), 'test CA');
+  result = run({ TEST_FRESH: '1' }, [...restorePostgres, '--postgres-config-dir', postgresConfig]);
+  assert.equal(result.status, 0, result.stderr);
+  const restoredPostgresRoot = path.join(postgresBackupRoot, 'recovered');
+  const postgresState = path.join(restoredPostgresRoot, fs.readdirSync(restoredPostgresRoot)[0]);
+  const postgresCompose = JSON.parse(fs.readFileSync(path.join(postgresState, 'compose.json')));
+  for (const service of ['web', 'ssh']) {
+    const binding = postgresCompose.services[service].volumes.find(volume => volume.target === '/run/secrets/moonhub-postgres');
+    assert.equal(binding.source, './postgres');
+  }
+  assert.equal(fs.readFileSync(path.join(postgresState, 'postgres/postgres.json'), 'utf8'), postgresJson);
+  assert.equal(fs.readFileSync(path.join(postgresState, 'postgres/root.crt'), 'utf8'), 'test CA');
+  assert.ok(fs.readFileSync(path.join(postgresState, 'upgrade.env'), 'utf8').includes('MOONHUB_POSTGRES_CONFIG_DIR='));
   const limitedRoot = path.join(root, 'backups/limited');
   result = run({ TEST_RESOURCE_LIMITS: '1', MOONHUB_BACKUP_DIR: limitedRoot });
   assert.equal(result.status, 0, result.stderr);

@@ -84,9 +84,7 @@ async test "webhook authorization subscriptions snapshots and stale configuratio
     }
     ping(pool, actor, repo, id)
     assert_eq(deliveries(pool, actor, repo, id)[0].kind, "ping")
-    pool.with_client(client => {
-      assert_true(client.query_all("PRAGMA foreign_key_check").is_empty())
-    })
+    @test_support.assert_foreign_keys_valid(pool)
   })
 }
 
@@ -570,7 +568,7 @@ async test "rolled back business events never escape and changed hooks invalidat
     })
     try
       pool.with_client(client => {
-        client.with_transaction(fn(tx) -> Unit raise {
+        client.with_transaction(async fn(tx) -> Unit {
           ignore(
             tx.execute(
               "INSERT INTO issue_activity(issue_id,actor_id,kind,body) VALUES(1,1,'comment','Never commit')",

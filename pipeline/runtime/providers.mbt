@@ -72,10 +72,10 @@ fn check_token(token : String) -> Unit raise {
 }
 
 ///|
-fn require_provider_admin(
+async fn require_provider_admin(
   pool : @database.Database,
   actor : @domain.CurrentUser,
-) -> Unit raise {
+) -> Unit {
   let current = @identity.active_user_by_name(pool, actor.name_key)
   guard current.id == actor.id && current.is_site_admin else {
     raise @domain.Forbidden(
@@ -85,11 +85,13 @@ fn require_provider_admin(
 }
 
 ///|
-fn provider_from_row(
-  client : @database.DbClient,
+async fn provider_from_row(
+  query_all : async (String, Array[&@database.DbParam]) -> Array[
+    @database.DbRow,
+  ],
   row : @database.DbRow,
   now : Int64,
-) -> Provider raise {
+) -> Provider {
   let id : Int64 = row.get_name("id")
   let seen : Int64? = row.get_name("last_seen_ms")
   {
@@ -99,12 +101,10 @@ fn provider_from_row(
     paused: row.get_name("paused"),
     revoked: row.get_name("revoked"),
     scope: ProviderScope::parse(row.get_name("repository_scope")),
-    repositories: client
-    .query_all(
+    repositories: query_all(
       "SELECT t.name_key AS owner, r.name FROM pipeline_provider_repository g JOIN repository r ON r.id = g.repository_id JOIN team t ON t.id = r.team_id WHERE g.provider_id = ? ORDER BY t.name_key, r.name",
-      params=[id],
-    )
-    .map(repo => {
+      [id],
+    ).map(repo => {
       let owner : String = repo.get_name("owner")
       let name : String = repo.get_name("name")
       owner + "/" + name
@@ -113,17 +113,15 @@ fn provider_from_row(
     online: seen is Some(seen) &&
     seen <= now &&
     now - seen < provider_contact_window_ms,
-    labels: client
-    .query_all(
+    labels: query_all(
       "SELECT label FROM pipeline_provider_label WHERE provider_id = ? ORDER BY label",
-      params=[id],
-    )
-    .map(label => label.get_name("label")),
+      [id],
+    ).map(label => label.get_name("label")),
   }
 }
 
 ///|
-pub fn Coordinator::create_provider(
+pub async fn Coordinator::create_provider(
   self : Coordinator,
   actor : @domain.CurrentUser,
   name : String,
@@ -131,7 +129,7 @@ pub fn Coordinator::create_provider(
   labels : Array[String],
   repositories : Array[@domain.RepoId],
   scope~ : ProviderScope = SelectedRepositories,
-) -> Provider raise {
+) -> Provider {
   require_provider_admin(self.pool, actor)
   check_token(token)
   guard @domain.valid_segment(name) && name.length() <= 64 else {
@@ -143,9 +141,11 @@ pub fn Coordinator::create_provider(
       message="All-repository scope cannot include a repository list.",
     )
   }
-  let repository_ids = repositories.map(repo => {
-    @repository.repository_scope(self.pool, actor, repo).id
-  })
+  let repository_ids = [
+    for repo in repositories => {
+      @repository.repository_scope(self.pool, actor, repo).id
+    }
+  ]
   self.pool.with_client(client => {
     client.with_transaction(
       tx => {
@@ -173,18 +173,18 @@ pub fn Coordinator::create_provider(
           .get_name("id")
         for label in labels {
           let _ = tx.execute(
-            "INSERT OR IGNORE INTO pipeline_provider_label (provider_id, label) VALUES (?, ?)",
+            "INSERT INTO pipeline_provider_label (provider_id, label) VALUES (?, ?) ON CONFLICT DO NOTHING",
             params=[id, label],
           )
         }
         for repository_id in repository_ids {
           let _ = tx.execute(
-            "INSERT OR IGNORE INTO pipeline_provider_repository (provider_id, repository_id) VALUES (?, ?)",
+            "INSERT INTO pipeline_provider_repository (provider_id, repository_id) VALUES (?, ?) ON CONFLICT DO NOTHING",
             params=[id, repository_id],
           )
         }
         provider_from_row(
-          client,
+          (sql, params) => tx.query_all(sql, params~),
           tx.query_one("SELECT * FROM pipeline_provider WHERE id = ?", params=[
             id,
           ]),
@@ -236,12 +236,12 @@ fn validate_macos_asg_labels(labels : Array[String]) -> Unit raise {
 }
 
 ///|
-pub fn Coordinator::set_provider_labels(
+pub async fn Coordinator::set_provider_labels(
   self : Coordinator,
   actor : @domain.CurrentUser,
   id : Int64,
   labels : Array[String],
-) -> Unit raise {
+) -> Unit {
   require_provider_admin(self.pool, actor)
   let labels = normalize_provider_labels(labels)
   let now = (self.clock)()
@@ -265,7 +265,7 @@ pub fn Coordinator::set_provider_labels(
         )
         for label in labels {
           let _ = tx.execute(
-            "INSERT OR IGNORE INTO pipeline_provider_label (provider_id, label) VALUES (?, ?)",
+            "INSERT INTO pipeline_provider_label (provider_id, label) VALUES (?, ?) ON CONFLICT DO NOTHING",
             params=[id, label],
           )
         }
@@ -293,7 +293,7 @@ pub fn Coordinator::set_provider_labels(
 }
 
 ///|
-pub fn Coordinator::ensure_provider(
+pub async fn Coordinator::ensure_provider(
   self : Coordinator,
   actor : @domain.CurrentUser,
   name : String,
@@ -302,7 +302,7 @@ pub fn Coordinator::ensure_provider(
   repositories : Array[@domain.RepoId],
   scope~ : ProviderScope? = None,
   preserve_existing~ : Bool = false,
-) -> Provider raise {
+) -> Provider {
   require_provider_admin(self.pool, actor)
   check_token(token)
   guard @domain.valid_segment(name) && name.length() <= 64 else {
@@ -324,7 +324,11 @@ pub fn Coordinator::ensure_provider(
             raise Conflict("provider is revoked")
           }
           if preserve_existing {
-            return provider_from_row(client, row, (self.clock)())
+            return provider_from_row(
+              (sql, params) => tx.query_all(sql, params~),
+              row,
+              (self.clock)(),
+            )
           }
         }
         let labels = normalize_provider_labels(labels)
@@ -333,9 +337,11 @@ pub fn Coordinator::ensure_provider(
             message="All-repository scope cannot include a repository list.",
           )
         }
-        let repository_ids = repositories.map(repo => {
-          @repository.repository_scope(self.pool, actor, repo).id
-        })
+        let repository_ids = [
+          for repo in repositories => {
+            @repository.repository_scope_tx(tx, actor, repo).id
+          }
+        ]
         let row = if existing is Some(row) {
           row
         } else {
@@ -355,13 +361,13 @@ pub fn Coordinator::ensure_provider(
         validate_environment_provider_labels(tx, id, labels)
         for label in labels {
           let _ = tx.execute(
-            "INSERT OR IGNORE INTO pipeline_provider_label (provider_id, label) VALUES (?, ?)",
+            "INSERT INTO pipeline_provider_label (provider_id, label) VALUES (?, ?) ON CONFLICT DO NOTHING",
             params=[id, label],
           )
         }
         for repository_id in repository_ids {
           let _ = tx.execute(
-            "INSERT OR IGNORE INTO pipeline_provider_repository (provider_id, repository_id) VALUES (?, ?)",
+            "INSERT INTO pipeline_provider_repository (provider_id, repository_id) VALUES (?, ?) ON CONFLICT DO NOTHING",
             params=[id, repository_id],
           )
         }
@@ -383,7 +389,7 @@ pub fn Coordinator::ensure_provider(
           cancel_unscoped_attempts(tx, id, (self.clock)())
         }
         provider_from_row(
-          client,
+          (sql, params) => tx.query_all(sql, params~),
           tx.query_one("SELECT * FROM pipeline_provider WHERE id = ?", params=[
             id,
           ]),
@@ -396,23 +402,30 @@ pub fn Coordinator::ensure_provider(
 }
 
 ///|
-pub fn Coordinator::list_providers(
+pub async fn Coordinator::list_providers(
   self : Coordinator,
   actor : @domain.CurrentUser,
-) -> Array[Provider] raise {
+) -> Array[Provider] {
   require_provider_admin(self.pool, actor)
   self.pool.with_client(client => {
-    client
-    .query_all("SELECT * FROM pipeline_provider ORDER BY id")
-    .map(row => provider_from_row(client, row, (self.clock)()))
+    let rows = client.query_all("SELECT * FROM pipeline_provider ORDER BY id")
+    [
+      for row in rows => {
+        provider_from_row(
+          (sql, params) => client.query_all(sql, params~),
+          row,
+          (self.clock)(),
+        )
+      }
+    ]
   })
 }
 
 ///|
-fn authenticate_provider(
+async fn authenticate_provider(
   tx : @database.DbTransaction,
   token : String,
-) -> @database.DbRow raise {
+) -> @database.DbRow {
   check_token(token)
   let row = tx.query_opt(
     "SELECT * FROM pipeline_provider WHERE token_hash = ? AND revoked = 0",
@@ -425,12 +438,12 @@ fn authenticate_provider(
 }
 
 ///|
-pub fn Coordinator::set_provider_paused(
+pub async fn Coordinator::set_provider_paused(
   self : Coordinator,
   actor : @domain.CurrentUser,
   id : Int64,
   paused : Bool,
-) -> Unit raise {
+) -> Unit {
   require_provider_admin(self.pool, actor)
   self.pool.with_client(client => {
     guard client.execute(
@@ -444,11 +457,11 @@ pub fn Coordinator::set_provider_paused(
 }
 
 ///|
-pub fn Coordinator::revoke_provider(
+pub async fn Coordinator::revoke_provider(
   self : Coordinator,
   actor : @domain.CurrentUser,
   id : Int64,
-) -> Unit raise {
+) -> Unit {
   require_provider_admin(self.pool, actor)
   let now = (self.clock)()
   self.pool.with_client(client => {

@@ -69,6 +69,9 @@ STORAGE_AWS_DIR=${MOONHUB_STORAGE_AWS_DIR:-}
 
 compose=(docker compose --env-file /dev/null --project-name "$PROJECT"
   -f "$ROOT/compose.yaml")
+if [ -n "${MOONHUB_POSTGRES_CONFIG_DIR:-}" ]; then
+  compose+=( -f "$ROOT/deploy/compose.postgres.yaml" )
+fi
 if [ -n "$OIDC_FILE" ]; then
   compose+=( -f "$ROOT/deploy/compose.oidc.yaml" )
 fi
@@ -158,6 +161,7 @@ Commands:
   build-base Build the dependency base only, or reuse it if already present.
   backup    Back up stopped Web/SSH/provider; keep DinD running for image export.
   restore <backup> [--replace] [--project NAME --http-port PORT --ssh-port PORT --pipeline-prefix A.B.C]
+            [--postgres-config-dir DIR]
             Restore exact saved images and data; --replace first backs up the target.
   status    Show Compose service status.
   config    Validate the resolved Compose configuration.

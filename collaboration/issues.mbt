@@ -10,11 +10,11 @@ fn validate_issue_content(title : String, description : String) -> Unit raise {
 }
 
 ///|
-fn validate_issue_assignee(
+async fn validate_issue_assignee(
   tx : @database.DbTransaction,
   scope : @repository.RepositoryScope,
   id : Int64,
-) -> Unit raise {
+) -> Unit {
   guard id == 0L ||
     tx.query_opt(
       "SELECT u.id FROM \"user\" AS u JOIN team_member AS tm ON tm.user_id = u.id WHERE tm.team_id = ? AND u.id = ? AND u.status = 'active'",
@@ -28,14 +28,14 @@ fn validate_issue_assignee(
 }
 
 ///|
-pub fn create_issue(
+pub async fn create_issue(
   pool : @database.Database,
   scope : @repository.RepositoryScope,
   actor : @domain.CurrentUser,
   title : String,
   description : String,
   assignee : Int64,
-) -> Int64 raise {
+) -> Int64 {
   @repository.authorize_repository(pool, actor, scope.repo, @repository.Write)
   let title = title.trim().to_owned()
   validate_issue_content(title, description)
@@ -49,7 +49,7 @@ pub fn create_issue(
       )
       let number : Int64 = row.get_name("number")
       let row = tx.query_one(
-        "INSERT INTO issue (repository_id, number, author_id, title, description, assignee_id) VALUES (?, ?, ?, ?, ?, NULLIF(?, 0)) RETURNING id",
+        "INSERT INTO issue (repository_id, number, author_id, title, description, assignee_id) VALUES (?, ?, ?, ?, ?, NULLIF(CAST(? AS BIGINT), 0)) RETURNING id",
         params=[scope.id, number, actor.id, title, description, assignee],
       )
       let id : Int64 = row.get_name("id")
@@ -60,9 +60,11 @@ pub fn create_issue(
         Issue(id),
         description,
       )
-      let _ = tx.execute(
-        "INSERT INTO issue_activity (issue_id, actor_id, kind) VALUES (?, ?, 'opened')",
-        params=[id, actor.id],
+      ignore(
+        tx.execute(
+          "INSERT INTO issue_activity (issue_id, actor_id, kind) VALUES (?, ?, 'opened')",
+          params=[id, actor.id],
+        ),
       )
       number
     })
@@ -70,7 +72,7 @@ pub fn create_issue(
 }
 
 ///|
-pub fn mutate_issue(
+pub async fn mutate_issue(
   pool : @database.Database,
   scope : @repository.RepositoryScope,
   actor : @domain.CurrentUser,
@@ -81,7 +83,7 @@ pub fn mutate_issue(
   description : String,
   assignee : Int64,
   body : String,
-) -> Unit raise {
+) -> Unit {
   @repository.authorize_repository(pool, actor, scope.repo, @repository.Write)
   if action != "comment" {
     guard actor.id == issue.author_id ||
@@ -100,12 +102,11 @@ pub fn mutate_issue(
             message="comment must contain 1-20000 characters",
           )
         }
-        let _ = tx.execute(
-          "INSERT INTO issue_activity (issue_id, actor_id, kind, body) VALUES (?, ?, 'comment', ?)",
-          params=[issue.id, actor.id, body],
-        )
         let comment_id : Int64 = tx
-          .query_one("SELECT last_insert_rowid() AS id")
+          .query_one(
+            "INSERT INTO issue_activity (issue_id, actor_id, kind, body) VALUES (?, ?, 'comment', ?) RETURNING id",
+            params=[issue.id, actor.id, body],
+          )
           .get_name("id")
         @attachments.replace_references(
           tx,
@@ -129,7 +130,7 @@ pub fn mutate_issue(
           validate_issue_content(title, description)
           validate_issue_assignee(tx, scope, assignee)
           tx.execute(
-            "UPDATE issue SET title = ?, description = ?, assignee_id = NULLIF(?, 0), edit_version = edit_version + 1, updated_at = datetime('now') WHERE id = ? AND edit_version = ?",
+            "UPDATE issue SET title = ?, description = ?, assignee_id = NULLIF(CAST(? AS BIGINT), 0), edit_version = edit_version + 1, updated_at = datetime('now') WHERE id = ? AND edit_version = ?",
             params=[title, description, assignee, issue.id, expected],
           )
         } else {

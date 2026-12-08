@@ -6,55 +6,70 @@ pub(all) enum RepoOperation {
 }
 
 ///|
-fn accessible_repository_scope(
+async fn accessible_repository_scope(
   pool : @database.Database,
   actor : @domain.CurrentUser,
   repo : @domain.RepoId,
   operation : RepoOperation,
-) -> RepositoryScope? raise {
+) -> RepositoryScope? {
   pool.with_client(client => {
-    let row = client.query_opt(
-      (
-        #|SELECT repository.id, repository.team_id, repository.visibility, actor.is_site_admin, team_member.role
-        #|FROM repository
-        #|JOIN team ON team.id = repository.team_id
-        #|JOIN "user" AS actor ON actor.id = ? AND actor.status = 'active'
-        #|LEFT JOIN team_member ON team_member.team_id = team.id
-        #|  AND team_member.user_id = actor.id
-        #|WHERE team.name_key = ? AND repository.name = ? AND repository.ready = 1
-      ),
-      params=[actor.id, repo.owner, repo.name],
+    query_accessible_repository_scope(
+      (sql, params) => client.query_opt(sql, params~),
+      actor,
+      repo,
+      operation,
     )
-    guard row is Some(row) else { return None }
-    let is_admin : Bool = row.get_name("is_site_admin")
-    let role : String? = row.get_name("role")
-    let visibility : String = row.get_name("visibility")
-    guard is_admin ||
-      role is Some("owner" | "admin" | "member") ||
-      (operation == Read && visibility == "public") else {
-      return None
-    }
-    Some({ id: row.get_name("id"), team_id: row.get_name("team_id"), repo, })
   })
 }
 
 ///|
-pub fn can_access_repository(
+async fn query_accessible_repository_scope(
+  query_opt : async (String, Array[&@database.DbParam]) -> @database.DbRow?,
+  actor : @domain.CurrentUser,
+  repo : @domain.RepoId,
+  operation : RepoOperation,
+) -> RepositoryScope? {
+  let row = query_opt(
+    (
+      #|SELECT repository.id, repository.team_id, repository.visibility, actor.is_site_admin, team_member.role
+      #|FROM repository
+      #|JOIN team ON team.id = repository.team_id
+      #|JOIN "user" AS actor ON actor.id = ? AND actor.status = 'active'
+      #|LEFT JOIN team_member ON team_member.team_id = team.id
+      #|  AND team_member.user_id = actor.id
+      #|WHERE team.name_key = ? AND repository.name = ? AND repository.ready = 1
+    ),
+    [actor.id, repo.owner, repo.name],
+  )
+  guard row is Some(row) else { return None }
+  let is_admin : Bool = row.get_name("is_site_admin")
+  let role : String? = row.get_name("role")
+  let visibility : String = row.get_name("visibility")
+  guard is_admin ||
+    role is Some("owner" | "admin" | "member") ||
+    (operation == Read && visibility == "public") else {
+    return None
+  }
+  Some({ id: row.get_name("id"), team_id: row.get_name("team_id"), repo, })
+}
+
+///|
+pub async fn can_access_repository(
   pool : @database.Database,
   actor : @domain.CurrentUser,
   repo : @domain.RepoId,
   operation : RepoOperation,
-) -> Bool raise {
+) -> Bool {
   accessible_repository_scope(pool, actor, repo, operation) is Some(_)
 }
 
 ///|
-pub fn authorize_repository(
+pub async fn authorize_repository(
   pool : @database.Database,
   actor : @domain.CurrentUser,
   repo : @domain.RepoId,
   operation : RepoOperation,
-) -> Unit raise {
+) -> Unit {
   guard can_access_repository(pool, actor, repo, operation) else {
     // Do not reveal whether a private repository exists to an unauthorized user.
     raise @domain.NotFound(message="repository not found or access denied")
@@ -64,11 +79,11 @@ pub fn authorize_repository(
 ///|
 /// Anonymous readers may only see registered, ready, public repositories.
 /// Authenticated readers retain the existing active-account and membership policy.
-fn try_readable_repository_scope(
+async fn try_readable_repository_scope(
   pool : @database.Database,
   actor : @domain.CurrentUser?,
   repo : @domain.RepoId,
-) -> RepositoryScope? raise {
+) -> RepositoryScope? {
   if actor is Some(actor) {
     accessible_repository_scope(pool, actor, repo, Read)
   } else {
@@ -93,11 +108,11 @@ fn try_readable_repository_scope(
 }
 
 ///|
-pub fn can_read_repository(
+pub async fn can_read_repository(
   pool : @database.Database,
   actor : @domain.CurrentUser?,
   repo : @domain.RepoId,
-) -> Bool raise {
+) -> Bool {
   try_readable_repository_scope(pool, actor, repo) is Some(_)
 }
 
@@ -108,28 +123,38 @@ pub async fn visible_repositories(
   actor : @domain.CurrentUser?,
 ) -> Array[@domain.RepoId] {
   let repos = @gitops.list_repositories(root)
-  repos.filter(repo => can_read_repository(pool, actor, repo))
+  let visible = []
+  for repo in repos {
+    if can_read_repository(pool, actor, repo) {
+      visible.push(repo)
+    }
+  }
+  visible
 }
 
 ///|
 /// Repositories of a namespace that the actor may see. A manager also sees
 /// names that are still being prepared, so their status page stays reachable.
-pub fn namespace_repositories(
+pub async fn namespace_repositories(
   pool : @database.Database,
   actor : @domain.CurrentUser?,
   team : @identity.TeamSummary,
   can_manage : Bool,
-) -> Array[TeamRepository] raise {
+) -> Array[TeamRepository] {
   let repositories = team_repositories(pool, team)
   if can_manage {
     repositories
   } else {
-    repositories.filter(repo => {
-      can_read_repository(pool, actor, {
-        owner: team.name_key,
-        name: repo.name,
-      })
-    })
+    let visible = []
+    for repo in repositories {
+      if can_read_repository(pool, actor, {
+          owner: team.name_key,
+          name: repo.name,
+        }) {
+        visible.push(repo)
+      }
+    }
+    visible
   }
 }
 
