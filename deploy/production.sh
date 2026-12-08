@@ -14,9 +14,20 @@ PROJECT=$MOONHUB_COMPOSE_PROJECT_NAME
 [[ "$PROJECT" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || exit 1
 REVISION=$(git rev-parse HEAD)
 RELEASE=${REVISION:0:12}
-WEB_IMAGE=moonhub:$RELEASE
-CONTROLLER_IMAGE=moonhub-controller:$RELEASE
-LOCAL_RUNNER_IMAGE=moonhub-runner:$RELEASE
+IMAGE_SET=''
+case "${1:-help}" in
+  pull-release|upgrade|status)
+    [ "$#" -le 2 ] || exit 2
+    if [ "$#" = 2 ]; then
+      [[ "$2" =~ ^[1-9][0-9]*-[1-9][0-9]*$ ]] || { printf 'Invalid release image set.\n' >&2; exit 2; }
+      IMAGE_SET=$2
+    fi
+    ;;
+esac
+IMAGE_TAG=$RELEASE${IMAGE_SET:+-ci-$IMAGE_SET}
+WEB_IMAGE=moonhub:$IMAGE_TAG
+CONTROLLER_IMAGE=moonhub-controller:$IMAGE_TAG
+LOCAL_RUNNER_IMAGE=moonhub-runner:$IMAGE_TAG
 TASK_IMAGE=$MOONHUB_ECR_REPOSITORY:$RELEASE
 SERVICE=moonhub-runner-controller.service
 STATE=${MOONHUB_CONTROLLER_STATE_DIR:-/var/lib/moonhub-runner/controller}
@@ -25,8 +36,9 @@ AWS=${MOONHUB_AWS_CLI:-/usr/local/bin/aws}
 BUILDER=${MOONHUB_BUILD_CONTAINER:-$PROJECT-buildkit}
 CACHE=${MOONHUB_BUILD_CACHE:-$PROJECT-buildkit-cache}
 BUILDER_LABEL=${MOONHUB_BUILD_OWNER:-$PROJECT}
-BUILD_STAGE=''
 CONTROLLER_STAGE=''
+IMAGE_AUTH_DIR=''
+IMAGE_RECEIPT_STAGE=''
 PROVIDER_STATE_FILE=''
 RESTORE_PROVIDER=0
 BUILDX=''
@@ -36,8 +48,9 @@ cleanup() {
   local result=$?
   if [ "$BUILD_STARTED" = 1 ]; then docker stop "$BUILDER" >/dev/null 2>&1 || true; fi
   if [ -n "$BUILDX" ]; then docker buildx rm "$BUILDX" >/dev/null 2>&1 || true; fi
-  if [ -n "$BUILD_STAGE" ]; then rm -rf -- "$BUILD_STAGE"; fi
   if [ -n "$CONTROLLER_STAGE" ]; then rm -rf -- "$CONTROLLER_STAGE"; fi
+  if [ -n "$IMAGE_AUTH_DIR" ]; then rm -rf -- "$IMAGE_AUTH_DIR"; fi
+  if [ -n "$IMAGE_RECEIPT_STAGE" ]; then rm -f -- "$IMAGE_RECEIPT_STAGE"; fi
   if [ "$RESTORE_PROVIDER" = 1 ] && ! restore_provider; then
     printf 'Provider pause state could not be restored; recovery journal: %s\n' "$PROVIDER_STATE_FILE" >&2
     result=1
@@ -72,10 +85,8 @@ build() {
   if matching_images; then printf 'Matching committed images already exist: %s\n' "$REVISION"; return; fi
   local platform
   platform=$(docker info --format '{{.OSType}}/{{.Architecture}}')
-  case "$platform" in linux/x86_64|linux/amd64) platform=linux/amd64 ;; *) printf 'Production ASG build currently requires x86_64 Linux.\n' >&2; return 1 ;; esac
+  case "$platform" in linux/x86_64|linux/amd64) ;; *) printf 'Production ASG build currently requires x86_64 Linux.\n' >&2; return 1 ;; esac
   [ "$(df -Pk "$ROOT" | awk 'NR == 2 {print $4}')" -ge 12582912 ] || { printf 'Need 12 GiB free build/backup headroom.\n' >&2; return 1; }
-  BUILD_STAGE=$(mktemp -d /tmp/moonhub-production-build.XXXXXX)
-  git archive HEAD | tar -xf - -C "$BUILD_STAGE"
   if docker inspect "$BUILDER" >/dev/null 2>&1; then
     docker inspect "$BUILDER" | jq -e --arg owner "$BUILDER_LABEL" '
       .[0] | .Config.Labels["io.moonhub.builder"] == $owner and
@@ -97,17 +108,7 @@ build() {
   BUILDX=$PROJECT-production-$$
   docker buildx create --name "$BUILDX" --driver remote "docker-container://$BUILDER" >/dev/null
   docker buildx inspect "$BUILDX" --bootstrap >/dev/null
-  jq -n --arg context "$BUILD_STAGE" --arg platform "$platform" --arg revision "$REVISION" \
-    --arg web "$WEB_IMAGE" --arg runner "$LOCAL_RUNNER_IMAGE" --arg controller "$CONTROLLER_IMAGE" \
-    --arg cn "${MOONHUB_USE_CN_MIRRORS:-0}" --arg moon "${MOONBIT_VERSION:-1.0.0-rc1+3c0520448}" '
-    def app($target; $tag): {context: $context, dockerfile: "Dockerfile", target: $target,
-      contexts: {"moonhub-base:local": "target:dependency-base"}, args: {MOONHUB_BASE_IMAGE: "moonhub-base:local"},
-      platforms: [$platform], tags: [$tag], output: ["type=docker"], labels: {"org.opencontainers.image.revision": $revision}};
-    {group: {default: {targets: ["web", "runner", "controller"]}}, target: {
-      "dependency-base": {context: $context, dockerfile: "deploy/base.Dockerfile", platforms: [$platform],
-        args: {MOONHUB_USE_CN_MIRRORS: $cn, MOONBIT_VERSION: $moon}},
-      web: app("runtime"; $web), runner: app("runner"; $runner), controller: app("runner-controller"; $controller)}}' > "$BUILD_STAGE/bake.json"
-  docker buildx bake --allow="fs.read=$BUILD_STAGE" --builder "$BUILDX" --file "$BUILD_STAGE/bake.json" --progress plain
+  bash "$ROOT/deploy/build-production-images.sh" "$BUILDX"
   matching_images
   docker stop "$BUILDER" >/dev/null
   BUILD_STARTED=0
@@ -118,6 +119,59 @@ publish() {
   "$AWS" ecr get-login-password --region "$MOONHUB_AWS_REGION" | docker login --username AWS --password-stdin "$registry"
   docker tag "$LOCAL_RUNNER_IMAGE" "$TASK_IMAGE"
   docker push "$TASK_IMAGE"
+}
+pull_release() {
+  local prefix=${MOONHUB_RELEASE_ECR_PREFIX:?Set the release ECR prefix in production.env}
+  [[ "$prefix" =~ ^[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/moonhub-release$ ]] || {
+    printf 'Invalid release ECR prefix.\n' >&2; return 1;
+  }
+  local registry=${prefix%%/*} repository_prefix=${prefix#*/}
+  local receipt_dir=$STATE/release-images receipt tag=$REVISION-$IMAGE_SET
+  receipt=$receipt_dir/$tag.json
+  local name digest reference local_image
+  local format='{{.Os}}/{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}}'
+  local -a references=() local_images=("$WEB_IMAGE" "$LOCAL_RUNNER_IMAGE" "$CONTROLLER_IMAGE")
+  clean_checkout
+  for name in web runner controller; do
+    if [ -f "$receipt" ]; then
+      digest=$(jq -er --arg prefix "$prefix" --arg tag "$tag" --arg name "$name" \
+        'select(.prefix == $prefix and .tag == $tag) | .digests[$name]' "$receipt")
+    else
+      digest=$("$AWS" ecr describe-images --no-paginate --region "$MOONHUB_AWS_REGION" \
+        --registry-id "${registry%%.*}" --repository-name "$repository_prefix/$name" --image-ids "imageTag=$tag" \
+        --query 'imageDetails[0].imageDigest' --output text)
+    fi
+    [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { printf 'Invalid %s release digest.\n' "$name" >&2; return 1; }
+    reference=$prefix/$name@$digest
+    if ! docker image inspect "$reference" >/dev/null 2>&1; then
+      if [ -z "$IMAGE_AUTH_DIR" ]; then
+        IMAGE_AUTH_DIR=$(mktemp -d /tmp/moonhub-release-auth.XXXXXX)
+        "$AWS" ecr get-login-password --region "$MOONHUB_AWS_REGION" | \
+          docker --config "$IMAGE_AUTH_DIR" login --username AWS --password-stdin "$registry"
+      fi
+      docker --config "$IMAGE_AUTH_DIR" pull --platform linux/amd64 "$reference"
+    fi
+    [ "$(docker image inspect -f "$format" "$reference")" = "linux/amd64 $REVISION" ] || {
+      printf 'Release image platform or source revision does not match: %s\n' "$reference" >&2; return 1;
+    }
+    references+=("$reference")
+  done
+  if [ ! -f "$receipt" ]; then
+    install -d -m 700 "$receipt_dir"
+    IMAGE_RECEIPT_STAGE=$(mktemp "$receipt_dir/.release.XXXXXX")
+    jq -n --arg prefix "$prefix" --arg tag "$tag" --arg web "${references[0]#*@}" \
+      --arg runner "${references[1]#*@}" --arg controller "${references[2]#*@}" \
+      '{prefix: $prefix, tag: $tag, digests: {web: $web, runner: $runner, controller: $controller}}' > "$IMAGE_RECEIPT_STAGE"
+    mv "$IMAGE_RECEIPT_STAGE" "$receipt"
+    IMAGE_RECEIPT_STAGE=''
+  fi
+  local i
+  for i in "${!references[@]}"; do
+    local_image=${local_images[i]}
+    docker tag "${references[i]}" "$local_image"
+    printf 'Prepared %s from %s\n' "$local_image" "${references[i]}"
+  done
+  TASK_IMAGE=${references[1]}
 }
 web_deploy() {
   local settings
@@ -196,8 +250,12 @@ install_controller() {
 }
 upgrade() {
   clean_checkout
-  build
-  publish
+  if [ -n "$IMAGE_SET" ]; then
+    pull_release
+  else
+    build
+    publish
+  fi
   prepare_controller
   web_deploy check-oidc
   discover_dind
@@ -280,6 +338,7 @@ case "${1:-help}" in
     ;;
   build) build ;;
   publish) publish ;;
+  pull-release) [ -n "$IMAGE_SET" ] || exit 2; pull_release ;;
   controller) install_controller ;;
   upgrade) upgrade ;;
   status)
@@ -294,5 +353,5 @@ case "${1:-help}" in
         --startup "$DIND_STARTUP_IMAGE" --state "$DIND_STATE/deployed-images.json"
     fi
     ;;
-  *) printf 'Usage: deploy/production.sh checkout BRANCH | build | publish | controller | upgrade | status\n';;
+  *) printf 'Usage: deploy/production.sh checkout BRANCH | build | publish | pull-release IMAGE_SET | controller | upgrade [IMAGE_SET] | status [IMAGE_SET]\n';;
 esac

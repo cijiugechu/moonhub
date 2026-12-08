@@ -110,7 +110,7 @@ e['MOONHUB_SPOT_ASG']='spot'; assert '--spot-asg' in m.render(e)
   fs.writeFileSync(path.join(fixture,'deploy/production.sh'), fs.readFileSync('deploy/production.sh','utf8')
     .replaceAll('/etc/systemd/system/',installed+'/')
     .replaceAll('/usr/local/bin/moonhub-runner',installedBinary));
-  for (const name of ['production-provider-state.cjs','production-readiness.cjs','controller-unit.py','production-dind-state.cjs','production-dind.sh']) {
+  for (const name of ['build-production-images.sh','production-provider-state.cjs','production-readiness.cjs','controller-unit.py','production-dind-state.cjs','production-dind.sh']) {
     fs.writeFileSync(path.join(fixture,'deploy',name),fs.readFileSync('deploy/'+name,'utf8').replaceAll('/etc/systemd/system/',installed+'/'));
   }
   // The policy helper is exercised against a stateful Docker fixture separately.
@@ -156,7 +156,16 @@ if(a[0]==='-H'){
  else if(a[0]==='ps' && process.env.TEST_DIND_BUSY==='1')console.log('task-container');
  process.exit(0);
 }
-if(a[0]==='image'){if(fs.existsSync(process.env.TEST_BUILT))console.log(process.env.TEST_REVISION);else process.exit(1);}
+if(a[0]==='--config'){
+ if(a[2]==='login')fs.readFileSync(0);
+ if(a[2]==='pull' && a.at(-1).includes('/controller@') && process.env.TEST_PULL_FAIL==='1')process.exit(1);
+}
+else if(a[0]==='image'){
+ if(a.at(-1).includes('@sha256:')){
+  if(!a.includes('-f'))process.exit(1);
+  console.log('linux/amd64 '+(process.env.TEST_RELEASE_MISMATCH==='1'?'wrong-revision':process.env.TEST_REVISION));
+ }else if(fs.existsSync(process.env.TEST_BUILT))console.log(process.env.TEST_REVISION);else process.exit(1);
+}
 else if(a[0]==='info')console.log('linux/x86_64');
 else if(a[0]==='inspect')process.exit(1);
 else if(a[0]==='create')console.log('controller-extract');
@@ -169,10 +178,13 @@ else if(a[0]==='exec' && a.includes('node')){
  process.stdout.write(r.stdout);process.stderr.write(r.stderr);process.exit(r.status ?? 1);
 }
 else if(a[0]==='buildx' && a[1]==='bake'){
- const b=JSON.parse(fs.readFileSync(a[a.indexOf('--file')+1]));
+ const bakeFile=a[a.indexOf('--file')+1];
+ const b=JSON.parse(fs.readFileSync(bakeFile));
  assert.ok(a.includes('--allow=fs.read='+b.target.web.context));
  assert.deepEqual(b.group.default.targets,['web','runner','controller']);
  assert.equal(b.target.web.labels['org.opencontainers.image.revision'],process.env.TEST_REVISION);
+ assert.equal(b.target.web.tags[0],'moonhub:'+process.env.TEST_REVISION.slice(0,12));
+ assert.notEqual(path.dirname(bakeFile),b.target.web.context);
  assert.ok(!fs.existsSync(path.join(b.target.web.context,'private-secret')));
  assert.ok(!fs.existsSync(path.join(b.target.web.context,'deploy/production.env')));
  if(process.env.TEST_BUILD_FAIL==='1')process.exit(7);
@@ -242,16 +254,23 @@ if(a[0]==='start'||a[0]==='restart')fs.writeFileSync(process.env.TEST_SERVICE_ST
   fs.writeFileSync(path.join(root,'bin/aws'),`#!${process.execPath}
 const fs=require('node:fs'),{DatabaseSync}=require('node:sqlite'),a=process.argv.slice(2);
 fs.appendFileSync(process.env.TEST_LOG,JSON.stringify(['aws',...a])+String.fromCharCode(10));
-if(a[0]==='ecr')console.log('fake-registry-password');
+if(a[0]==='ecr' && a[1]==='describe-images'){
+ const role=a[a.indexOf('--repository-name')+1].split('/')[1];
+ const tag=a[a.indexOf('--image-ids')+1];
+ if(tag.endsWith('-999-1'))process.exit(254);
+ const digests=tag.endsWith('-345-1')?{web:'d',runner:'e',controller:'f'}:{web:'a',runner:'b',controller:'c'};
+ console.log('sha256:'+digests[role].repeat(64));
+}
+else if(a[0]==='ecr')console.log('fake-registry-password');
 else if(a[0]==='autoscaling'){
  console.log(JSON.stringify({AutoScalingGroups:['on','spot'].map(name=>({AutoScalingGroupName:name,DesiredCapacity:process.env.TEST_ASG_BUSY==='1'?1:0,Instances:process.env.TEST_ASG_BUSY==='1'?[{InstanceId:'idle'}]:[]}))}));
 }
 `,{mode:0o755});
-  function runUpgrade(extra={}) {
+  function runUpgrade(extra={}, args=[]) {
     fs.writeFileSync(log,'');
     if(extra.TEST_SERVICE_INACTIVE==='1')fs.rmSync(serviceState,{force:true});
     else fs.writeFileSync(serviceState,extra.TEST_SERVICE_ACTIVATING==='1'?'activating':'active');
-    const result=spawnSync('bash',['deploy/production.sh','upgrade'],{cwd:fixture,env:{...upgradeEnv,...extra},encoding:'utf8',timeout:10000});
+    const result=spawnSync('bash',['deploy/production.sh','upgrade',...args],{cwd:fixture,env:{...upgradeEnv,...extra},encoding:'utf8',timeout:10000});
     return {...result,calls:fs.readFileSync(log,'utf8').trim().split(String.fromCharCode(10)).filter(Boolean).map(JSON.parse)};
   }
   const paused=()=>upgradeDb.prepare('SELECT paused FROM pipeline_provider WHERE id=1').get().paused;
@@ -269,6 +288,43 @@ else if(a[0]==='autoscaling'){
   assert.ok(pauseIndex>upgraded.calls.findIndex(a=>a[0]==='push'),'paused claims during image publication');
   assert.ok(pauseIndex>upgraded.calls.findIndex(a=>a[0]==='systemctl'&&a[1]==='stop'),'temporary pause retired idle workers');
   assert.ok(upgraded.calls.findIndex(a=>a.includes('restore'))<upgraded.calls.findIndex(a=>a[0]==='systemctl'&&a[1]==='start'));
+  const releaseEnv = {MOONHUB_RELEASE_ECR_PREFIX:'123456789012.dkr.ecr.us-west-2.amazonaws.com/moonhub-release'};
+  const receipt = path.join(controllerState,'release-images',revision+'-123-2.json');
+  const short = revision.slice(0,12);
+  for (const failure of [{TEST_PULL_FAIL:'1'}, {TEST_RELEASE_MISMATCH:'1'}]) {
+    const rejected = runUpgrade({...releaseEnv,...failure}, ['123-2']);
+    assert.notEqual(rejected.status,0);
+    assert.ok(!rejected.calls.some(a=>a.includes('pause-all') || a[0]==='web-upgrade' || a[0]==='tag'));
+    assert.ok(!fs.existsSync(receipt));
+  }
+  const pulled = runUpgrade(releaseEnv, ['123-2']);
+  assert.equal(pulled.status,0,pulled.stderr);
+  const lookups = pulled.calls.filter(a=>a.includes('describe-images'));
+  assert.equal(lookups.length,3);
+  assert.ok(lookups.every(a=>a.includes('imageTag='+revision+'-123-2')));
+  assert.equal(pulled.calls.filter(a=>a.includes('pull')).length,3);
+  assert.ok(pulled.calls.every((a,i)=>!a.includes('pull') || (a.at(-1).includes('@sha256:') && i<pulled.calls.findIndex(a=>a.includes('pause-all')))));
+  assert.ok(!pulled.calls.some(a=>a[0]==='buildx'||a[0]==='push'));
+  assert.deepEqual(pulled.calls.filter(a=>a[0]==='tag').map(a=>a.at(-1)),
+    ['moonhub','moonhub-runner','moonhub-controller'].map(repo=>repo+':'+short+'-ci-123-2'));
+  const pinned = JSON.parse(fs.readFileSync(receipt,'utf8'));
+  assert.equal(pinned.tag,revision+'-123-2');
+  const retry = runUpgrade(releaseEnv, ['123-2']);
+  assert.equal(retry.status,0,retry.stderr);
+  assert.ok(!retry.calls.some(a=>a.includes('describe-images')));
+  assert.deepEqual(retry.calls.filter(a=>a.includes('pull')).map(a=>a.at(-1).split('@')[1]),Object.values(pinned.digests));
+  const missingBatch = runUpgrade(releaseEnv, ['999-1']);
+  assert.notEqual(missingBatch.status,0);
+  assert.ok(!missingBatch.calls.some(a=>a.includes('pause-all') || a[0]==='tag'));
+  const newBatch = runUpgrade(releaseEnv, ['345-1']);
+  assert.equal(newBatch.status,0,newBatch.stderr);
+  assert.equal(newBatch.calls.filter(a=>a.includes('describe-images')&&a.includes('imageTag='+revision+'-345-1')).length,3);
+  assert.deepEqual(newBatch.calls.filter(a=>a.includes('pull')).map(a=>a.at(-1).split('@')[1]),
+    ['d','e','f'].map(digit=>'sha256:'+digit.repeat(64)));
+  assert.deepEqual(JSON.parse(fs.readFileSync(receipt,'utf8')),pinned);
+  const fallback = runUpgrade(releaseEnv);
+  assert.equal(fallback.status,0,fallback.stderr);
+  assert.ok(fallback.calls.some(a=>a[0]==='tag'&&a[1]==='moonhub-runner:'+short&&a[2].endsWith('/runner:'+short)));
   assert.ok(fs.existsSync(serviceState));
   upgraded=runUpgrade({TEST_SERVICE_INACTIVE:'1'});
   assert.equal(upgraded.status,0,upgraded.stderr);
