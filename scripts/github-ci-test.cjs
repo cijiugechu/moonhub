@@ -87,11 +87,15 @@ test('Mooncakes skill CI validates registry history before production publicatio
   assert.ok(versionJob);
   assert.match(versionJob, /Install pinned MoonBit toolchain[\s\S]*deploy\/install-moonbit\.sh/);
   assert.match(versionJob, /moonx moonbit-community\/skills list --json[\s\S]*--detect-bump "\$skill_baseline"[\s\S]*--check-registry "\$registry"/);
+  assert.match(versionJob, /grep -q 'HTTP 404'[\s\S]*grep -q '\^already_published=true\$'/);
+  assert.doesNotMatch(versionJob, /\brg\b/);
   assert.match(versionJob, /published-moonhub-skill[\s\S]*diff -ru skills\/moonhub/);
 
   const bump = production.match(/^  mooncakes-skill-bump:\n([\s\S]+?)(?=^  publish-mooncakes:)/m)?.[1];
   assert.ok(bump);
   assert.match(bump, /needs: verify[\s\S]*if: github\.event_name == 'push'[\s\S]*--detect-bump "\$baseline"/);
+  assert.match(bump, /grep -q 'HTTP 404'/);
+  assert.doesNotMatch(bump, /\brg\b/);
 
   const publish = production.match(/^  publish-mooncakes:\n([\s\S]+)$/m)?.[1];
   assert.ok(publish);
@@ -447,6 +451,9 @@ test('compiler verification rejects a successful install of the wrong version', 
 test('development PR cancellation and production serialization have independent scopes', () => {
   assert.match(development, /pull_request:\n    branches: \[development\]/);
   assert.match(development, /name: Development required/);
+  const linux = development.match(/^  linux:\n([\s\S]*?)(?=^  [a-z-]+:)/m)?.[1];
+  assert.ok(linux);
+  assert.match(linux, /name: Development Linux tests[\s\S]*timeout-minutes: 20/);
   assert.match(development, /group: development-ci-\$\{\{ github.event.pull_request.number \}\}\n  cancel-in-progress: true/);
   assert.doesNotMatch(development, /^    paths/mi, 'required development check must always run');
   assert.doesNotMatch(development, /id-token: write|uses: .*deploy\.yml/);
