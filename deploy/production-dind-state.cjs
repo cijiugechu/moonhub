@@ -84,8 +84,9 @@ async function main() {
       }
     };
     if (operation === 'inventory') {
-      console.log(JSON.stringify({format:1,provider:{id:String(provider.id),name:provider.name},environments:await environments(),
-        protected_images:columns.length ? (await db.prepare('SELECT environment_json FROM pipeline_provider_environment WHERE provider_id=?').all(provider.id)).map(row => JSON.parse(row.environment_json).image) : []}));
+      const current = await environments();
+      console.log(JSON.stringify({format:1,provider:{id:String(provider.id),name:provider.name},environments:current,
+        protected_images:[config.runner_image,...current.map(row => row.environment.image)]}));
     } else if (operation === 'preflight') {
       const managed = await validatePolicy(JSON.parse(argument));
       console.log(JSON.stringify({format:1,policy:JSON.parse(argument),before:await snapshot(),managed:managed.map(value => value.id)}));

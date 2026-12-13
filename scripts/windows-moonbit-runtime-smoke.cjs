@@ -1,5 +1,5 @@
-// Install the real MoonBit toolchain as ContainerUser, then remove the runner's
-// bin directory from DLL lookup exactly as the upstream core installer does.
+// Bundle the pinned MoonBit toolchain as ContainerUser with only its own bin
+// directory on PATH, so DLLs next to the runner cannot satisfy its dependencies.
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -15,12 +15,17 @@ const docker = ['--host', 'npipe:////./pipe/docker_engine'];
 const script = String.raw`
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$env:MOONBIT_INSTALL_VERSION = '${version}'
+$version = [Uri]::EscapeDataString('${version}')
 $env:MOON_HOME = Join-Path (Get-Location) 'moonhub-moon'
-$installer = Join-Path $env:TEMP 'install-moonbit.ps1'
-Invoke-WebRequest https://cli.moonbitlang.com/install/powershell.ps1 -OutFile $installer
-& $installer
-if ($LASTEXITCODE -ne 0) { throw "MoonBit installation failed: $LASTEXITCODE" }
+$toolchain = Join-Path $env:TEMP 'moonbit-toolchain.zip'
+$coreArchive = Join-Path $env:TEMP 'moonbit-core.zip'
+# The versioned archives are the inputs to the upstream installer. Extract
+# directly into a fresh directory to isolate runtime checks from the installer's
+# replace-in-place operation, which can fail when Windows holds the staged bin.
+Invoke-WebRequest "https://cli.moonbitlang.com/binaries/$version/moonbit-windows-x86_64.zip" -OutFile $toolchain
+Invoke-WebRequest "https://cli.moonbitlang.com/cores/core-$version.zip" -OutFile $coreArchive
+Expand-Archive -LiteralPath $toolchain -DestinationPath $env:MOON_HOME
+Expand-Archive -LiteralPath $coreArchive -DestinationPath (Join-Path $env:MOON_HOME 'lib')
 
 $project = Join-Path (Get-Location) 'moonhub-core-probe'
 New-Item -ItemType Directory $project | Out-Null
@@ -33,6 +38,15 @@ $moon = Join-Path $env:MOON_HOME 'bin/moon.exe'
 $env:PATH = Split-Path $moon
 & $moon version --all
 if ($LASTEXITCODE -ne 0) { throw "MoonBit cannot start with restricted PATH: $LASTEXITCODE" }
+Push-Location (Join-Path $env:MOON_HOME 'lib/core')
+try {
+  & $moon bundle --warn-list -a --all
+  if ($LASTEXITCODE -ne 0) { throw "MoonBit core bundle failed: $LASTEXITCODE" }
+  & $moon bundle --warn-list -a --target wasm-gc --quiet
+  if ($LASTEXITCODE -ne 0) { throw "MoonBit wasm-gc core bundle failed: $LASTEXITCODE" }
+} finally {
+  Pop-Location
+}
 foreach ($target in 'wasm', 'wasm-gc', 'js', 'native') {
   $core = Join-Path $env:MOON_HOME "lib/core/_build/$target/release/bundle/bigint/bigint.mi"
   if (-not (Test-Path $core)) { throw "MoonBit core bundle is missing: $core" }
