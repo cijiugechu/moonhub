@@ -129,47 +129,42 @@ async fn fetch_secrets(
 }
 
 ///|
-async fn fetch_source(
-  server : String,
-  id : String,
-  token : String,
-  suffix~ : String = "source",
-) -> Bytes {
-  let client = @http.Client(server)
-  defer client.close()
-  let response = client.get("/-/runner-api/v1/attempts/\{id}/\{suffix}", extra_headers={
-    "Authorization": "Bearer " + token,
-  })
-  if response.code != 200 {
-    if response.code < 400 ||
-      response.code >= 500 ||
-      [401, 408, 409, 425, 429].contains(response.code) {
-      raise Rejected(response.code)
+async fn read_source_error(client : @http.Client, code : Int32) -> Unit {
+  guard code == 200 else {
+    if code < 400 || code >= 500 || [401, 408, 409, 425, 429].contains(code) {
+      raise Rejected(code)
     }
-    let body : Array[Byte] = []
-    while client.read_some(max_len=4096) is Some(chunk) {
-      let remaining = 4096 - body.length()
-      body.push_iter(chunk[:remaining].iter())
-      if body.length() == 4096 {
+    let body = @buffer.Buffer()
+    while body.length() < 4096 {
+      guard client.read_some(max_len=4096 - body.length()) is Some(chunk) else {
         break
       }
+      body.write_bytesview(chunk[:])
     }
-    let detail = @utf8.decode_lossy(Bytes::from_array(body))
+    let detail = @utf8.decode_lossy(body.to_bytes())
       .replace_all(old="\r", new=" ")
       .replace_all(old="\n", new=" ")
-    raise ServiceFailure(response.code, detail)
+    raise ServiceFailure(code, detail)
   }
-  let bytes : Array[Byte] = []
-  while client.read_some(max_len=8192) is Some(chunk) {
+}
+
+///|
+async fn fetch_source(server : String, id : String, token : String) -> Bytes {
+  let client = @http.Client(server)
+  defer client.close()
+  let response = client.get("/-/runner-api/v1/attempts/\{id}/source", extra_headers={
+    "Authorization": "Bearer " + token,
+  })
+  read_source_error(client, response.code)
+  let bytes = @buffer.Buffer()
+  while client.read_some(max_len=65536) is Some(chunk) {
     guard bytes.length().to_int64() + chunk.length().to_int64() <=
       @protocol.max_source_bytes else {
       raise InvalidResponse
     }
-    for byte in chunk {
-      bytes.push(byte)
-    }
+    bytes.write_bytesview(chunk[:])
   }
-  Bytes::from_array(bytes)
+  bytes.to_bytes()
 }
 
 ///|
@@ -185,25 +180,7 @@ async fn fetch_implicit_source(
     "/-/runner-api/v1/attempts/\{id}/source?format=archive",
     extra_headers={ "Authorization": "Bearer " + token },
   )
-  if response.code != 200 {
-    if response.code < 400 ||
-      response.code >= 500 ||
-      [401, 408, 409, 425, 429].contains(response.code) {
-      raise Rejected(response.code)
-    }
-    let body : Array[Byte] = []
-    while client.read_some(max_len=4096) is Some(chunk) {
-      let remaining = 4096 - body.length()
-      body.push_iter(chunk[:remaining].iter())
-      if body.length() == 4096 {
-        break
-      }
-    }
-    let detail = @utf8.decode_lossy(Bytes::from_array(body))
-      .replace_all(old="\r", new=" ")
-      .replace_all(old="\n", new=" ")
-    raise ServiceFailure(response.code, detail)
-  }
+  read_source_error(client, response.code)
   let file = @fs.open(
     path,
     mode=WriteOnly,
