@@ -94,7 +94,10 @@ def build_policy(raw, account, region):
         if pool['platform'] == 'Linux':
             if pool['selector'] not in ('ubuntu-22.04', 'ubuntu-24.04'):
                 raise ValueError(f'Unsupported Linux runtime for {name}')
-            match(r'[a-z0-9./_-]+:[a-zA-Z0-9._-]+', pool['base_task_image'], 'preloaded Linux task image')
+            match(
+                r'[a-z0-9./_-]+(?::[a-zA-Z0-9._-]+|@sha256:' + DIGEST + r')',
+                pool['base_task_image'], 'preloaded Linux task image',
+            )
             match(r'sha256:' + DIGEST, pool['base_task_id'], 'preloaded Linux image ID')
             match(r'/dev/(sd|xvd)[a-z][0-9]?', pool['root_device'], 'Linux AMI root device')
         elif pool['platform'] != 'Windows':
@@ -110,12 +113,13 @@ def component(pool, revision, bundle_uri, bundle_sha):
     if linux:
         archive = '/var/tmp/moonhub-release-runtime.tar'
         verify = f"printf '%s  %s\\n' {bundle_sha} {archive} | sha256sum --check --strict"
-        bake = (ROOT / 'runner-release-linux.sh').read_text()
-        # Run the tracked script in its own shell so its strict options and trap
-        # don't interfere with the AWSTOE command wrapper.
-        install = f"bash -s -- {shlex.join([archive, pool['base_task_image'], image, revision])} <<'MOONHUB_BAKE'\n{bake}MOONHUB_BAKE"
+        bake = base64.b64encode((ROOT / 'runner-release-linux.sh').read_bytes()).decode()
+        # AWSTOE reserves double braces for parameter interpolation. Decode
+        # the tracked shell script at runtime so its Dockerfile templates stay
+        # literal until Docker builds the image.
+        install = f"printf '%s' {shlex.quote(bake)} | base64 -d | bash -s -- {shlex.join([archive, pool['base_task_image'], image, revision])}"
         commands = ['set -Eeuo pipefail', verify,
-                    f'test "$(docker inspect --type image --format "{{{{.Id}}}}" {pool["base_task_image"]})" = {pool["base_task_id"]}',
+                    f'test "$(docker inspect --type image --format "$(printf \'%b\' \'\\173\\173.Id\\175\\175\')" {pool["base_task_image"]})" = {pool["base_task_id"]}',
                     install, f'rm -- {archive}', 'cloud-init clean --logs --machine-id']
         test = ['set -Eeuo pipefail', '/usr/local/bin/moonhub-runner --help >/dev/null',
                 f"docker run --rm --network none --entrypoint /usr/local/bin/moonhub-runner {image} execute --probe-environment",
