@@ -5,6 +5,9 @@ cd "$(dirname "$0")/.."
 repo=$PWD
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/moonhub-smoke.XXXXXXXX")
 project="moonhub-smoke-$(date +%s)-$$"
+export MOONHUB_POSTGRES_CONFIG_DIR
+MOONHUB_POSTGRES_CONFIG_DIR=$(node scripts/fixtures/docker-postgres.cjs "$tmp")
+unset MOONHUB_DATA_VOLUME MOONHUB_SSH_KEYS_VOLUME
 export MOONHUB_SMOKE_SECRET="$tmp/root_password"
 export MOONHUB_SSH_IMPORT_DIR="$tmp/ssh-import"
 export MOONHUB_OIDC_CONFIG_FILE="$tmp/workflow-oidc.json"
@@ -156,6 +159,26 @@ test "$status" = 303
 curl --fail --silent --show-error -b "$tmp/cookies" "$http/-/settings/ssh-keys" > "$tmp/settings"
 revoke_path=$(settings_value revoke < "$tmp/settings")
 "${compose[@]}" exec -T --user git web moonhub repo-create root/demo
+# Running Web retains the entrypoint's private copy. A new container must read
+# the current bind mount without initializing an accidentally selected schema.
+(
+  export MOONHUB_COMPOSE_PROJECT_NAME="$project" MOONHUB_ROOT_PASSWORD_FILE="$MOONHUB_SMOKE_SECRET"
+  export MOONHUB_IMAGE="${MOONHUB_IMAGE:-moonhub:local}" MOONHUB_DEPLOY_LOCK_DIR="$tmp/upgrade.lock"
+  export MOONHUB_DEPLOY_ENV_FILE="$tmp/upgrade.env"
+  touch "$MOONHUB_DEPLOY_ENV_FILE"
+  bash deploy/deploy.sh check-upgrade
+  "${compose[@]}" exec -T postgres psql -U postgres -d moonhub -c 'CREATE SCHEMA empty_site'
+  config=$MOONHUB_POSTGRES_CONFIG_DIR/postgres.json
+  cp "$config" "$tmp/original.json"
+  jq '.schema = "empty_site"' "$tmp/original.json" > "$config"
+  if bash deploy/deploy.sh check-upgrade 2>"$tmp/rejected"; then
+    echo 'Upgrade accepted an empty PostgreSQL schema' >&2
+    exit 1
+  fi
+  grep -q 'Cannot verify an existing MoonHub PostgreSQL schema' "$tmp/rejected"
+  cp "$tmp/original.json" "$config"
+  test "$("${compose[@]}" exec -T postgres psql -U postgres -d moonhub -Atc "SELECT to_regclass('empty_site.moonhub_schema') IS NULL")" = t
+)
 curl --fail --silent --show-error -b "$tmp/cookies" "$http/root/demo" > "$tmp/response"
 grep -Fq 'This repository is empty' "$tmp/response"
 grep -Fq '<strong>0</strong> commits' "$tmp/response"
@@ -255,13 +278,16 @@ if grep -Eq 'Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED
 fi
 # Verify the private failure reason through the trusted container, not the UI.
 "${compose[@]}" exec -T --user git web node --no-warnings -e '
-const { DatabaseSync } = require("node:sqlite");
-const db = new DatabaseSync(process.env.DB_PATH, { readOnly: true });
-const job = db.prepare("SELECT j.last_error FROM repository_job j JOIN repository r ON r.id = j.repository_id WHERE r.name = ?").get("imported");
-if (!/Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED/.test(job?.last_error || "")) {
-  throw new Error("The rejected import did not record a host-verification failure");
-}
-db.close();
+const { openDeploymentPostgres } = require("/app/deploy/postgres-client.cjs");
+(async () => {
+  const db = await openDeploymentPostgres(process.env.MOONHUB_POSTGRES_CONFIG, true);
+  try {
+    const job = await db.prepare("SELECT j.last_error FROM repository_job j JOIN repository r ON r.id = j.repository_id WHERE r.name = ?").get("imported");
+    if (!/Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED/.test(job?.last_error || "")) {
+      throw new Error("The rejected import did not record a host-verification failure");
+    }
+  } finally { await db.close(); }
+})();
 '
 if git ls-remote "ssh://git@127.0.0.1:$ssh_port/smoke-team/imported.git" > "$tmp/denied" 2>&1; then
   printf '%s\n' 'An incomplete import was exposed over SSH' >&2

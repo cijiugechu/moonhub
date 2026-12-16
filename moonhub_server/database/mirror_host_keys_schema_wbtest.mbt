@@ -1,6 +1,6 @@
 ///|
 async test "baseline leaves mirror host trust empty and preserves SSH keys" {
-  @test_support.with_ssh_test_db(pool => {
+  @test_support.with_ssh_test_db(fresh=true, pool => {
     pool.with_client(client => {
       client.batch_execute(
         "INSERT INTO repository_mirror(id,repository_id,creator_id,url,active,force_push,prune,status) VALUES(1,1,1,'git@source.example:org/demo.git',0,0,0,'disabled');" +
@@ -18,11 +18,14 @@ async test "baseline leaves mirror host trust empty and preserves SSH keys" {
       assert_eq((row.get_name("public_key") : String), "existing-public")
       assert_eq(
         (
-          client.query_one("PRAGMA user_version").get_name("user_version") :
-          Int64),
+          client
+          .query_one("SELECT version FROM moonhub_schema")
+          .get_name("version") : Int64),
         database_schema_version,
       )
-      assert_true(client.query_all("PRAGMA foreign_key_check").is_empty())
+      assert_true(
+        client.query_all(@test_support.unvalidated_foreign_keys).is_empty(),
+      )
     })
   })
 }

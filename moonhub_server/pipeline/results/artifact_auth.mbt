@@ -42,60 +42,57 @@ pub async fn Service::artifact_runtime(
   }
   @runtime.Coordinator::new(self.pool).authenticate_attempt(id, token)
   self.pool.with_client(client => {
-    client.with_transaction(
-      tx => {
-        let now = (self.clock)()
-        let row = @runtime.live_attempt(
-          tx.reader(),
-          id,
-          request.execution_id,
-          now,
+    client.with_transaction(tx => {
+      let now = (self.clock)()
+      let row = @runtime.live_attempt(
+        tx.reader(),
+        id,
+        request.execution_id,
+        now,
+      )
+      let expires = Int64::min(now + 3600000L, row.deadline_ms)
+      let run : Int64 = row.run_id
+      let payload : Json = {
+        "scp": "Actions.Results:" + run.to_string() + ":" + id.to_string(),
+        "exp": (expires / 1000L).to_double(),
+      }
+      let credential = base64url(
+          @utf8.encode("{\"alg\":\"HS256\",\"typ\":\"JWT\"}"),
+        ) +
+        "." +
+        base64url(@utf8.encode(payload.stringify())) +
+        "." +
+        @identity.random_hex(32)
+      let hash = @identity.hash_token(credential)
+      // This opaque JWT-shaped credential is validated by its complete hash, not
+      // by trusting caller-supplied claims. Never reuse the runner lease token.
+      ignore(
+        tx.execute(
+          "DELETE FROM pipeline_artifact_runtime WHERE attempt_id=? AND expires_ms<=?",
+          params=[id, now],
+        ),
+      )
+      guard tx
+        .query_all(
+          "SELECT token_hash FROM pipeline_artifact_runtime WHERE attempt_id=?",
+          params=[id],
         )
-        let expires = Int64::min(now + 3600000L, row.deadline_ms)
-        let run : Int64 = row.run_id
-        let payload : Json = {
-          "scp": "Actions.Results:" + run.to_string() + ":" + id.to_string(),
-          "exp": (expires / 1000L).to_double(),
-        }
-        let credential = base64url(
-            @utf8.encode("{\"alg\":\"HS256\",\"typ\":\"JWT\"}"),
-          ) +
-          "." +
-          base64url(@utf8.encode(payload.stringify())) +
-          "." +
-          @identity.random_hex(32)
-        let hash = @identity.hash_token(credential)
-        // This opaque JWT-shaped credential is validated by its complete hash, not
-        // by trusting caller-supplied claims. Never reuse the runner lease token.
-        ignore(
-          tx.execute(
-            "DELETE FROM pipeline_artifact_runtime WHERE attempt_id=? AND expires_ms<=?",
-            params=[id, now],
-          ),
-        )
-        guard tx
-          .query_all(
-            "SELECT token_hash FROM pipeline_artifact_runtime WHERE attempt_id=?",
-            params=[id],
-          )
-          .length() <
-          128 else {
-          raise @domain.BadRequest(message="too many artifact runtime grants")
-        }
-        ignore(
-          tx.execute(
-            "INSERT INTO pipeline_artifact_runtime(token_hash,attempt_id,execution_id,origin,expires_ms) VALUES(?,?,?,?,?)",
-            params=[hash, id, request.execution_id, request.origin, expires],
-          ),
-        )
-        {
-          token: credential,
-          results_url: request.origin,
-          expires_ms: expires.to_string(),
-        }
-      },
-      immediate=true,
-    )
+        .length() <
+        128 else {
+        raise @domain.BadRequest(message="too many artifact runtime grants")
+      }
+      ignore(
+        tx.execute(
+          "INSERT INTO pipeline_artifact_runtime(token_hash,attempt_id,execution_id,origin,expires_ms) VALUES(?,?,?,?,?)",
+          params=[hash, id, request.execution_id, request.origin, expires],
+        ),
+      )
+      {
+        token: credential,
+        results_url: request.origin,
+        expires_ms: expires.to_string(),
+      }
+    })
   })
 }
 
@@ -106,19 +103,22 @@ async fn artifact_access(
   now : Int64,
 ) -> ArtifactAccess {
   let grant = tx.query_opt(
-    "SELECT * FROM pipeline_artifact_runtime WHERE token_hash=? AND expires_ms>?",
-    params=[hash, now],
+    (
+      $|SELECT runtime.attempt_id, runtime.origin, live.run_id, live.repository_id
+      $|FROM pipeline_artifact_runtime runtime JOIN (\{@runtime.running_attempt_sql}) live
+      $| ON live.id=runtime.attempt_id AND live.execution_id=runtime.execution_id
+      $|WHERE runtime.token_hash=?2 AND runtime.expires_ms>?1 AND live.authorized
+    ),
+    params=[now, hash],
   )
   guard grant is Some(grant) else {
     raise @domain.Unauthorized(message="invalid artifact runtime")
   }
-  let id : Int64 = grant.get_name("attempt_id")
-  let row = @runtime.live_attempt(tx, id, grant.get_name("execution_id"), now)
   {
     runtime_hash: hash,
-    attempt_id: id,
-    run_id: row.run_id,
-    repository_id: row.repository_id,
+    attempt_id: grant.get_name("attempt_id"),
+    run_id: grant.get_name("run_id"),
+    repository_id: grant.get_name("repository_id"),
     origin: grant.get_name("origin"),
   }
 }

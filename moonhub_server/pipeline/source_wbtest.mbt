@@ -586,8 +586,11 @@ async test "implicit archive streams repeated files beyond the bundle download l
     ).unwrap()
     ignore(coordinator.runtime.start(id, attempt_secret, 1))
     let mut size = 0L
-    coordinator.runtime.stream_source_archive(root, id, attempt_secret, bytes => {
-      size += bytes.length().to_int64()
+    @test_support.measure_transfer(pool, archive=true, chunks => {
+      coordinator.runtime.stream_source_archive(root, id, attempt_secret, bytes => {
+        chunks.val += 1L
+        size += bytes.length().to_int64()
+      })
     })
     assert_true(size > @protocol.max_source_bytes)
   })
@@ -634,4 +637,53 @@ async test "contents none denies both archive and Git source credentials" {
     },
     workflow="permissions: {}\n" + @test_support.single_job_workflow,
   )
+}
+
+///|
+async test "archive records revoked access before sending a second chunk" {
+  with_protocol_fixture((c, pool, root, run, _, clock) => {
+    let dir = protocol_repo.git_dir(root)
+    let reference = run.source_ref.replace_all(
+      old="/pipelines/",
+      new="/source-archives/",
+    )
+    let object = @gitops.merge_git(
+        dir,
+        ["hash-object", "-w", "--stdin"],
+        input="x".repeat(131072),
+      )
+      .trim()
+      .to_owned()
+    ignore(@gitops.merge_git(dir, ["update-ref", reference, object]))
+    let id = @protocol.parse_decimal(
+      c.runtime.claim(provider_secret, claim_request()).unwrap().attempt_id,
+    ).unwrap()
+    ignore(c.runtime.start(id, attempt_secret, 1))
+    let mut chunks = 0
+    try
+      c.runtime.stream_source_archive(root, id, attempt_secret, _ => {
+        chunks += 1
+        pool.with_client(client => {
+          ignore(
+            client.execute(
+              "UPDATE team_member SET role='member' WHERE team_id=1 AND user_id=1",
+            ),
+          )
+        })
+      })
+    catch {
+      @runtime.Conflict(_) => ()
+      err => raise err
+    } noraise {
+      _ => fail("revocation did not stop the archive")
+    }
+    assert_eq(chunks, 1)
+    pool.with_client(client => {
+      let row = client.query_one(
+        "SELECT cancel_at_ms FROM pipeline_job_attempt WHERE id=?",
+        params=[id],
+      )
+      assert_eq((row.get_name("cancel_at_ms") : Int64?), Some(clock.val))
+    })
+  })
 }

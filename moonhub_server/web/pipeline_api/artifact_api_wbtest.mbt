@@ -25,6 +25,7 @@ async fn with_artifact_http(
     @protocol.Assignment,
     String,
   ) -> Unit,
+  clock~ : () -> Int64 = () => @env.now().reinterpret_as_int64(),
   oidc~ : Bool = false,
   workflow~ : String = artifact_http_workflow,
   inputs~ : Map[String, Json] = Map([]),
@@ -47,7 +48,7 @@ async fn with_artifact_http(
     let storage = @env.get_env_var("MOONHUB_TEST_S3_CONFIG").map(text => {
       @storage.Config::parse(@json.parse(text))
     })
-    let c = test_services(pool, oidc?, storage?)
+    let c = test_services(pool, oidc?, storage?, clock~)
     let token = "a".repeat(64)
     ignore(
       c.runtime.create_provider(
@@ -148,74 +149,90 @@ async fn with_artifact_http(
 
 ///|
 async test "artifact HTTP mounts validate credentials Twirp fields and Azure block operations" {
-  with_artifact_http((port, c, _, _, a, lease) => {
+  with_artifact_http((port, c, pool, _, a, lease) => {
     let id = @protocol.parse_decimal(a.attempt_id).unwrap()
     let execution = "e".repeat(32)
     ignore(c.runtime.start(id, lease, 1, execution_id=execution))
-    let origin = "http://127.0.0.1:\{port}"
-    let (status, granted) = @web_testkit.runner_post_json(
-      port,
-      "/attempts/" + a.attempt_id + "/artifact-runtime",
-      ToJson::to_json(@protocol.ArtifactRuntimeRequest::{
-        version: 1,
-        execution_id: execution,
-        origin,
-      }).stringify(),
-      token=lease,
-    )
-    assert_eq(status, 200)
-    let grant : @protocol.ArtifactRuntime = @json.from_json(granted)
-    let client = @http.Client(origin)
-    defer client.close()
-    let endpoint = "/twirp/github.actions.results.api.v1.ArtifactService/"
-    let request : Json = {
-      "workflow_run_backend_id": a.run_id,
-      "workflow_job_run_backend_id": a.attempt_id,
-      "name": "http",
-      "version": 4,
-    }
-    let bad = client.post(endpoint + "CreateArtifact", request.stringify(), extra_headers={
-      "Content-Type": "application/json",
-      "Authorization": "Bearer " + lease,
-    })
-    assert_eq(bad.code, 401)
-    assert_true(client.read_all().json() is { "code": "unauthenticated", .. })
-    let response = client.post(
-      endpoint + "CreateArtifact",
-      request.stringify(),
-      extra_headers={
+    @async.with_task_group(group => {
+      let heartbeat : @async.Task[Unit] = group.spawn(() => {
+        for ;; {
+          @async.sleep(5000)
+          ignore(c.runtime.heartbeat(id, lease, 1))
+        }
+      })
+      defer heartbeat.cancel()
+      let origin = "http://127.0.0.1:\{port}"
+      let (status, granted) = @web_testkit.runner_post_json(
+        port,
+        "/attempts/" + a.attempt_id + "/artifact-runtime",
+        ToJson::to_json(@protocol.ArtifactRuntimeRequest::{
+          version: 1,
+          execution_id: execution,
+          origin,
+        }).stringify(),
+        token=lease,
+      )
+      assert_eq(status, 200)
+      let grant : @protocol.ArtifactRuntime = @json.from_json(granted)
+      let client = @http.Client(origin)
+      defer client.close()
+      let endpoint = "/twirp/github.actions.results.api.v1.ArtifactService/"
+      let request : Json = {
+        "workflow_run_backend_id": a.run_id,
+        "workflow_job_run_backend_id": a.attempt_id,
+        "name": "http",
+        "version": 4,
+      }
+      let bad = client.post(endpoint + "CreateArtifact", request.stringify(), extra_headers={
         "Content-Type": "application/json",
-        "Authorization": "Bearer " + grant.token,
-      },
-    )
-    assert_eq(response.code, 200)
-    guard client.read_all().json() is { "signed_upload_url": String(url), .. } else {
-      fail("missing upload URL")
-    }
-    let path = url.strip_prefix(origin).unwrap().to_owned()
-    let upload = client.put(path + "&comp=block&blockid=YQ%3D%3D", b"archive")
-    assert_eq(upload.code, 201)
-    ignore(client.read_all())
-    let entries : Array[String] = ["<Latest>YQ==</Latest>"]
-    for i = 1; i < 256; i = i + 1 {
-      let block = "part" + i.to_string()
-      let staged = client.put(path + "&comp=block&blockid=" + block, b"x")
-      assert_eq(staged.code, 201)
+        "Authorization": "Bearer " + lease,
+      })
+      assert_eq(bad.code, 401)
+      assert_true(client.read_all().json() is { "code": "unauthenticated", .. })
+      let response = client.post(
+        endpoint + "CreateArtifact",
+        request.stringify(),
+        extra_headers={
+          "Content-Type": "application/json",
+          "Authorization": "Bearer " + grant.token,
+        },
+      )
+      assert_eq(response.code, 200)
+      guard client.read_all().json() is { "signed_upload_url": String(url), .. } else {
+        fail("missing upload URL")
+      }
+      let path = url.strip_prefix(origin).unwrap().to_owned()
+      @test_support.measure_transfer(pool, archive=false, chunks => {
+        let upload = client.put(
+          path + "&comp=block&blockid=YQ%3D%3D",
+          b"archive",
+        )
+        assert_eq(upload.code, 201)
+        ignore(client.read_all())
+        chunks.val += 1L
+        let entries : Array[String] = ["<Latest>YQ==</Latest>"]
+        for i = 1; i < 256; i = i + 1 {
+          let block = "part" + i.to_string()
+          let staged = client.put(path + "&comp=block&blockid=" + block, b"x")
+          assert_eq(staged.code, 201)
+          ignore(client.read_all())
+          chunks.val += 1L
+          entries.push("<Latest>" + block + "</Latest>")
+        }
+        let commit = client.put(
+          path + "&comp=blocklist",
+          "<?xml version=\"1.0\" encoding=\"utf-8\"?><BlockList>" +
+          entries.join("") +
+          "</BlockList>",
+        )
+        assert_eq(commit.code, 201)
+        assert_true(commit.headers.get("etag") is Some(_))
+        ignore(client.read_all())
+      })
+      let oversized = client.put(path + "&comp=blocklist", " ".repeat(65537))
+      assert_eq(oversized.code, 413)
       ignore(client.read_all())
-      entries.push("<Latest>" + block + "</Latest>")
-    }
-    let commit = client.put(
-      path + "&comp=blocklist",
-      "<?xml version=\"1.0\" encoding=\"utf-8\"?><BlockList>" +
-      entries.join("") +
-      "</BlockList>",
-    )
-    assert_eq(commit.code, 201)
-    assert_true(commit.headers.get("etag") is Some(_))
-    ignore(client.read_all())
-    let oversized = client.put(path + "&comp=blocklist", " ".repeat(65537))
-    assert_eq(oversized.code, 413)
-    ignore(client.read_all())
+    })
   })
 }
 
@@ -346,7 +363,9 @@ async fn upstream_service_smoke(enabled : String, script_name : String) -> Unit 
         "SELECT COUNT(*) AS count FROM pipeline_artifact WHERE state='ready'",
       )
       assert_eq((row.get_name("count") : Int64), 2L)
-      assert_true(client.query_all("PRAGMA foreign_key_check").is_empty())
+      assert_true(
+        client.query_all(@test_support.unvalidated_foreign_keys).is_empty(),
+      )
     })
   })
 }
@@ -540,7 +559,7 @@ async test "artifact streams time out stalled writers and release transfer capac
     stall: true,
   }
   try
-    with_artifact_transfer(transfers, () => (), () => {
+    with_artifact_transfer(transfers, () => (), _ => {
       @web_context.stream_artifact(
         () => file.read_some(max_len=65536),
         writer,
@@ -568,7 +587,7 @@ async test "artifact transfers bound queue waits and reauthorize before sending 
     with_artifact_transfer(
       transfers,
       () => (),
-      () => entered.val = true,
+      _ => entered.val = true,
       timeout_ms=10,
     )
   catch {
@@ -593,7 +612,7 @@ async test "artifact transfers bound queue waits and reauthorize before sending 
               raise @domain.Unauthorized(message="expired while queued")
             }
           },
-          () => entered.val = true,
+          _ => entered.val = true,
         )
       catch {
         @domain.Unauthorized(_) => ()
@@ -770,5 +789,40 @@ async test "Cache HTTP authenticates RPCs handles single PUT replay and accepts 
       200,
     )
     assert_true(client.read_all().json() is { "ok": true, .. })
+  })
+}
+
+///|
+async test "artifact upload rejects an expired attempt with an otherwise valid capability" {
+  let now = Ref(@env.now().reinterpret_as_int64())
+  with_artifact_http(clock=() => now.val, (port, c, _, _, a, lease) => {
+    let id = @protocol.parse_decimal(a.attempt_id).unwrap()
+    let execution = "e".repeat(32)
+    ignore(c.runtime.start(id, lease, 1, execution_id=execution))
+    let origin = "http://127.0.0.1:\{port}"
+    let grant = c.results.artifact_runtime(id, lease, {
+      version: 1,
+      execution_id: execution,
+      origin,
+    })
+    let created = c.results.artifact_rpc(grant.token, "CreateArtifact", {
+      "workflow_run_backend_id": a.run_id,
+      "workflow_job_run_backend_id": a.attempt_id,
+      "name": "expiry",
+      "version": 4,
+    })
+    guard created is { "signed_upload_url": String(url), .. } else {
+      fail("missing upload URL")
+    }
+    let client = @http.Client(origin)
+    defer client.close()
+    let path = url.strip_prefix(origin).unwrap().to_owned() +
+      "&comp=block&blockid=YQ%3D%3D"
+    now.val += @protocol.lease_ms - 1L
+    assert_eq(client.put(path, b"x").code, 201)
+    ignore(client.read_all())
+    now.val += 1L
+    assert_eq(client.put(path, b"y").code, 401)
+    assert_true(client.read_all().json() is { "code": "unauthenticated", .. })
   })
 }

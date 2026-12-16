@@ -1,6 +1,6 @@
 ///|
 async test "baseline preserves display preferences and account timestamps" {
-  @test_support.with_ssh_test_db(pool => {
+  @test_support.with_ssh_test_db(fresh=true, pool => {
     pool.with_client(client => {
       client.batch_execute(
         "UPDATE \"user\" SET created_at='2024-01-02 03:04:05' WHERE id=1;",
@@ -34,11 +34,14 @@ async test "baseline preserves display preferences and account timestamps" {
       )
       assert_eq(
         (
-          client.query_one("PRAGMA user_version").get_name("user_version") :
-          Int64),
+          client
+          .query_one("SELECT version FROM moonhub_schema")
+          .get_name("version") : Int64),
         database_schema_version,
       )
-      assert_true(client.query_all("PRAGMA foreign_key_check").is_empty())
+      assert_true(
+        client.query_all(@test_support.unvalidated_foreign_keys).is_empty(),
+      )
     })
   })
 }

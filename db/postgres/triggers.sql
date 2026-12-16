@@ -637,7 +637,7 @@ CREATE FUNCTION mh_release_asset_delete() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
   INSERT INTO release_blob_garbage(location,storage_key,due_ms)
-  VALUES(old.location,old.storage_key,CAST(unixepoch('now') AS BIGINT)*1000+600000) ON CONFLICT DO NOTHING;
+  VALUES(old.location,old.storage_key,floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint + 600000) ON CONFLICT DO NOTHING;
   RETURN OLD;
 END;
 $$;
@@ -1005,7 +1005,7 @@ BEGIN
   FROM pipeline_job j
   JOIN pipeline_run_saved_environment saved ON saved.run_id=j.run_id AND saved.job_key=j.job_key
   JOIN pipeline_expanded_job_runner_identity expanded ON expanded.job_id=j.id
-    AND expanded.identity_json=saved.expanded_identity_json
+    AND expanded.identity_json::jsonb=saved.expanded_identity_json::jsonb
   WHERE j.id=NEW.job_id;
   RETURN NEW;
 END;
