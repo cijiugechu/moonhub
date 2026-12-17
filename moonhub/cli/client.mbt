@@ -1,9 +1,13 @@
 ///|
+const RESPONSE_LIMIT_MIB : Int32 = 4
+
+///|
 pub suberror CliError {
   Invalid(String)
   Rejected(Int32, String, String)
   InvalidResponse
   InvalidHttpResponse(Int32)
+  ResponseTooLarge(Int32)
   TimedOut
   WatchTimedOut
   StaleWatchVersion
@@ -75,12 +79,27 @@ pub async fn request(
       (@http.Post, Some(@utf8.encode(body.stringify())), "application/json")
     (Some(_), Some(_)) => raise Invalid("choose JSON or a raw request body")
   }
-  guard exchange_api(
-      server, token, verb, path, payload, content_type, allow_http,
-    )
-    is Some(result) else {
-    raise InvalidResponse
+  let response = exchange_api(
+    server, token, verb, path, payload, content_type, allow_http,
+  ) catch {
+    Rejected(status, code, message) as err => {
+      // A rejected write may echo the supplied credential in either field.
+      let secret = match body {
+        Some({ "secret": String(value), .. }) => value
+        Some({ "value": String(value), .. }) if path.contains("/secrets/") =>
+          value
+        _ => ""
+      }
+      if [token, secret].any(value => {
+          !value.is_empty() && (message.contains(value) || code.contains(value))
+        }) {
+        raise rejected_response(status, Json::null())
+      }
+      raise err
+    }
+    err => raise err
   }
+  guard response is Some(result) else { raise InvalidResponse }
   result
 }
 
@@ -134,11 +153,12 @@ async fn exchange_api(
       let success = status >= 200 && status < 300
       let bytes : Array[Byte] = []
       while client.read_some(max_len=8192) is Some(chunk) {
-        guard bytes.length() + chunk.length() <= 4194304 else {
+        guard bytes.length() + chunk.length() <=
+          RESPONSE_LIMIT_MIB * 1024 * 1024 else {
           if !success {
             raise rejected_response(status, Json::null())
           }
-          raise InvalidHttpResponse(status)
+          raise ResponseTooLarge(status)
         }
         for byte in chunk {
           bytes.push(byte)
@@ -149,7 +169,7 @@ async fn exchange_api(
       }
       let json = @json.parse(
         @utf8.decode(Bytes::from_array(bytes)),
-        preserve_number_repr=passthrough,
+        preserve_number_repr=true,
       ) catch {
         _ if !success => raise rejected_response(status, Json::null())
         _ => raise InvalidHttpResponse(status)
@@ -172,9 +192,13 @@ fn rejected_response(status : Int32, body : Json) -> CliError {
     429 => "rate_limited"
     _ => "http_error"
   }
+  let standard : @v1.ErrorResponse? = Some(decode_response(body)) catch {
+    _ => None
+  }
+  if standard is Some(response) {
+    return Rejected(status, response.error.code, response.error.message)
+  }
   let (code, message) = match body {
-    { "error": { "code": String(code), "message": String(message), .. }, .. } =>
-      (code, message)
     { "error": { "message": String(message), .. }, .. } =>
       (fallback_code, message)
     { "message": String(message), .. } => (fallback_code, message)
@@ -237,18 +261,8 @@ pub fn terminal_text(value : String, multiline~ : Bool = false) -> String {
 }
 
 ///|
-async fn request_and_render(
-  server : String,
-  token : String,
-  path : String,
-  body : Json?,
-  allow_http~ : Bool,
-  json~ : Bool,
-) -> Unit {
-  let result = request(server, token, path, body, allow_http~)
-  if json {
-    println(result.stringify())
-  } else {
-    render(result)
+fn[T : @json.FromJson] decode_response(value : Json) -> T raise CliError {
+  @json.from_json(value) catch {
+    _ => raise InvalidResponse
   }
 }

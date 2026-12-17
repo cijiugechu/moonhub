@@ -18,7 +18,7 @@ fn page_option() -> @argparse.OptionArg {
   @argparse.OptionArg(
     "page",
     default_values=["1"],
-    about="Page number starting at 1. Continue when has_more is true.",
+    about="Page number from 1 to 100000 (default 1). Continue when has_more is true.",
   )
 }
 
@@ -111,8 +111,29 @@ async fn read_text_input(
 ///|
 async fn read_body(matches : @argparse.Matches) -> String {
   if option(matches, "body-file") is Some(path) {
-    read_text_input(path, 16777216L, "--body-file")
+    read_text_input(
+      path,
+      @domain.MAX_MARKDOWN_SOURCE_BYTES.to_int64(),
+      "--body-file",
+    )
   } else {
     ""
   }
+}
+
+///|
+fn[T : @json.FromJson] contract_option(
+  options : @argparse.Matches,
+  key : String,
+) -> T raise CliError {
+  let value = required(options, key)
+  @json.from_json(Json::string(value)) catch {
+    _ => raise Invalid("invalid --\{key}")
+  }
+}
+
+///|
+fn page_number(options : @argparse.Matches) -> String raise CliError {
+  let page : @v1.Page = contract_option(options, "page")
+  page.0.to_string()
 }

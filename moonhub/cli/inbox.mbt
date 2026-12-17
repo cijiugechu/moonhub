@@ -50,18 +50,25 @@ async fn run_inbox(
   let (path, body) : (String, Json?) = match action {
     "list" =>
       (
-        "/inbox?filter=\{escape(required(options, "filter"))}&page=\{decimal(required(options, "page"))}",
+        "/inbox?filter=\{escape(required(options, "filter"))}&page=\{page_number(options)}",
         None,
       )
-    "read" => ("/inbox/\{id}/read", Some({}))
+    "read" =>
+      ("/inbox/\{id}/read", Some(ToJson::to_json(@v1.EmptyRequest::{ })))
     _ => raise Invalid("unsupported command")
   }
-  request_and_render(
-    server,
-    token,
-    path,
-    body,
-    allow_http~,
-    json=options.flags.get("json").unwrap_or(false),
-  )
+  let result = request(server, token, path, body, allow_http~)
+  let json = options.flags.get("json").unwrap_or(false)
+  if action == "list" {
+    let page : @v1.InboxPage = decode_response(result)
+    if !json {
+      for item in page.items {
+        println("\{terminal_text(item.kind)}\t\{terminal_text(item.title)}")
+      }
+      return
+    }
+  } else {
+    ignore((decode_response(result) : @v1.NotificationLink))
+  }
+  println(result.stringify())
 }

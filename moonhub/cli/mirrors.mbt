@@ -175,57 +175,54 @@ fn mirror_command() -> @argparse.Command {
 }
 
 ///|
-fn mirror_settings(
-  action : String,
+fn mirror_flag(
   options : @argparse.Matches,
-) -> Map[String, Json] raise CliError {
-  let fields : Map[String, Json] = Map([])
-  if action == "create" || options.sources.get("url") is Some(Argv) {
-    fields["url"] = Json(required(options, "url"))
-  }
-  if options.sources.get("branch") is Some(Argv) {
-    fields["branch"] = Json(required(options, "branch"))
-  } else if options.flags.get("all-branches").unwrap_or(false) {
-    fields["branch"] = Json::null()
-  }
-  for (name, field) in [("force-push", "force_push"), ("prune", "prune")] {
-    if options.sources.get(name) is Some(Argv) {
-      fields[field] = match required(options, name) {
-        "true" => Json(true)
-        "false" => Json(false)
-        _ => raise Invalid("--\{name} must be true or false")
-      }
+  name : String,
+) -> Bool? raise CliError {
+  if options.sources.get(name) is Some(Argv) {
+    match required(options, name) {
+      "true" => Some(true)
+      "false" => Some(false)
+      _ => raise Invalid("--\{name} must be true or false")
     }
+  } else {
+    None
   }
-  fields
+}
+
+///|
+fn mirror_branch(
+  options : @argparse.Matches,
+) -> @v1.Nullable[String]? raise CliError {
+  if options.sources.get("branch") is Some(Argv) {
+    Some(Nullable(Some(required(options, "branch"))))
+  } else if options.flags.get("all-branches").unwrap_or(false) {
+    Some(Nullable(None))
+  } else {
+    None
+  }
 }
 
 ///|
 // Confirmation trusts the entire scan. Never accept a matching key alongside
 // an unrecognized one, or advance to a newer version during verification.
 fn mirror_confirmation(
-  scan : Json,
+  mirror : @v1.Mirror,
   version : String,
   expected : String,
 ) -> Json raise CliError {
-  guard scan
-    is {
-      "version": String(observed),
-      "host_check": {
-        "challenge": String(challenge),
-        "fingerprints": Array(keys),
-        ..
-      },
-      ..
-    } &&
-    observed == version &&
-    !challenge.is_empty() else {
+  guard mirror.host_check.0 is Some(check) &&
+    mirror.version.0.to_string() == version &&
+    !check.challenge.is_empty() else {
     raise InvalidResponse
   }
-  guard keys is [String(fingerprint)] && fingerprint == expected else {
+  guard check.fingerprints is [fingerprint] && fingerprint == expected else {
     raise Invalid("SSH host fingerprint mismatch. Host trust was not changed.")
   }
-  { "version": version, "challenge": challenge }
+  ToJson::to_json(@v1.ConfirmMirrorHost::{
+    version: mirror.version,
+    challenge: check.challenge,
+  })
 }
 
 ///|
@@ -251,27 +248,27 @@ async fn run_mirror(
         server,
         token,
         path,
-        Some(Json(mirror_settings(action, options))),
+        Some(
+          ToJson::to_json(@v1.CreateMirror::{
+            url: required(options, "url"),
+            branch: mirror_branch(options),
+            active: None,
+            force_push: mirror_flag(options, "force-push"),
+            prune: mirror_flag(options, "prune"),
+          }),
+        ),
         allow_http~,
       )
     _ => {
-      let fields = if action == "edit" {
-        mirror_settings(action, options)
-      } else {
-        Map([])
-      }
       let version = if options.sources.get("version") is Some(Argv) {
-        decimal(required(options, "version"))
+        contract_option(options, "version")
       } else {
-        guard request(server, token, path, None, allow_http~)
-          is { "version": String(version), .. } else {
-          raise InvalidResponse
-        }
-        decimal(version) catch {
-          _ => raise InvalidResponse
-        }
+        let current : @v1.Mirror = decode_response(
+          request(server, token, path, None, allow_http~),
+        )
+        current.version
       }
-      fields["version"] = Json(version)
+      let body = ToJson::to_json(@v1.VersionRequest::{ version, })
       match action {
         "verify-host" => {
           let expected = required(options, "fingerprint")
@@ -279,10 +276,14 @@ async fn run_mirror(
             server,
             token,
             path + "/initialize-host",
-            Some(Json(fields)),
+            Some(body),
             allow_http~,
           )
-          let confirmation = mirror_confirmation(scan, version, expected)
+          let confirmation = mirror_confirmation(
+            decode_response(scan),
+            version.0.to_string(),
+            expected,
+          )
           request(
             server,
             token,
@@ -292,114 +293,112 @@ async fn run_mirror(
           )
         }
         "sync" | "delete" =>
+          request(server, token, path + "/" + action, Some(body), allow_http~)
+        "edit" | "enable" | "disable" => {
+          let input : @v1.EditMirror = {
+            version,
+            url: option(options, "url"),
+            branch: mirror_branch(options),
+            active: if action == "edit" {
+              None
+            } else {
+              Some(action == "enable")
+            },
+            force_push: mirror_flag(options, "force-push"),
+            prune: mirror_flag(options, "prune"),
+          }
+          guard @v1.WriteRequest::validate(input) else {
+            raise Invalid("at least one mirror setting required")
+          }
           request(
             server,
             token,
-            path + "/" + action,
-            Some(Json(fields)),
+            path,
+            Some(ToJson::to_json(input)),
             allow_http~,
           )
-        "edit" | "enable" | "disable" => {
-          if action != "edit" {
-            fields["active"] = Json(action == "enable")
-          }
-          request(server, token, path, Some(Json(fields)), allow_http~)
         }
         _ => raise Invalid("unknown mirror command")
       }
     }
   }
   let json = options.flags.get("json").unwrap_or(false)
-  if action == "public-key" {
-    guard result is { "public_key": String(key), .. } && !key.is_empty() else {
-      raise Invalid(
-        "This mirror has no SSH key. Save its settings to generate one.",
-      )
+  match action {
+    "delete" => {
+      require_acknowledgement(result)
+      if !json {
+        println("Mirror deleted.")
+      }
     }
-    if json {
-      println(({ "public_key": key } : Json).stringify())
-    } else {
-      println(terminal_text(key))
-    }
-  } else if json {
-    println(result.stringify())
-  } else {
-    match (action, result) {
-      ("delete", { "ok": True, .. }) => println("Mirror deleted.")
-      ("list", { "items": Array(items), .. }) => {
-        if items.is_empty() {
+    "list" => {
+      let list : @v1.MirrorList = decode_response(result)
+      if !json {
+        if list.items.is_empty() {
           println("No push mirrors.")
         }
-        for item in items {
+        for item in list.items {
           print_mirror(item)
         }
       }
-      ("history", { "items": Array(items), .. }) => {
-        if items.is_empty() {
+    }
+    "history" => {
+      let history : @v1.ListResponse[@v1.MirrorAttempt] = decode_response(
+        result,
+      )
+      if !json {
+        if history.items.is_empty() {
           println("No transfer attempts.")
         }
-        for item in items {
-          guard item
-            is {
-              "started_at": String(start),
-              "status": String(status),
-              "error": String(error),
-              ..
-            } else {
-            raise InvalidResponse
-          }
+        for item in history.items {
           println(
-            "\{terminal_text(start)}\t\{terminal_text(status)}\t\{terminal_text(error)}",
+            "\{terminal_text(item.started_at)}\t\{terminal_text(item.status)}\t\{terminal_text(item.error)}",
           )
         }
       }
-      (
-        "view",
-        {
-          "force_push": force,
-          "prune": prune,
-          "fingerprints": Array(trusted),
-          ..
-        },
-      ) => {
-        print_mirror(result)
-        println("  Force updates: \{force is True}    Prune: \{prune is True}")
-        if trusted.is_empty() {
-          println("  Host unverified")
+    }
+    _ => {
+      let mirror : @v1.Mirror = decode_response(result)
+      if action == "public-key" {
+        let output = OutputPolicy::PublicKey(mirror).prepare()
+        if json {
+          println(output.stringify())
+        } else {
+          println(terminal_text(mirror.public_key))
         }
-        for key in trusted {
-          guard key is String(fingerprint) else { raise InvalidResponse }
-          println("  Trusted host: \{terminal_text(fingerprint)}")
+        return
+      }
+      if !json {
+        print_mirror(mirror)
+        if action == "view" {
+          println(
+            "  Force updates: \{mirror.force_push}    Prune: \{mirror.prune}",
+          )
+          if mirror.fingerprints.is_empty() {
+            println("  Host unverified")
+          }
+          for fingerprint in mirror.fingerprints {
+            println("  Trusted host: \{terminal_text(fingerprint)}")
+          }
         }
       }
-      _ => print_mirror(result)
     }
+  }
+  if json {
+    remove_credentials(result)
+    println(result.stringify())
   }
 }
 
 ///|
-fn print_mirror(item : Json) -> Unit raise CliError {
-  guard item
-    is {
-      "id": String(id),
-      "version": String(version),
-      "url": String(url),
-      "branch": branch,
-      "status": String(status),
-      "error": String(error),
-      ..
-    } else {
-    raise InvalidResponse
-  }
-  let scope = match branch {
-    String(name) => "branch " + terminal_text(name)
-    Null => "all branches and tags"
-    _ => raise InvalidResponse
+fn print_mirror(item : @v1.Mirror) -> Unit {
+  let scope = match item.branch.0 {
+    Some(name) => "branch " + terminal_text(name)
+    None => "all branches and tags"
   }
   println(
-    "\{terminal_text(id)}\t\{terminal_text(url)}\t\{scope}\t\{terminal_text(status)}\tversion \{terminal_text(version)}",
+    "\{item.id.0}\t\{terminal_text(item.url)}\t\{scope}\t\{terminal_text(item.status)}\tversion \{item.version.0}",
   )
-  if !error.is_empty() {
-    println("  \{terminal_text(error)}")
+  if !item.error.is_empty() {
+    println("  \{terminal_text(item.error)}")
   }
 }

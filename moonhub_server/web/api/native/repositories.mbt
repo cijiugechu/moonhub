@@ -13,7 +13,7 @@ let repositories_api_module : @moonback.Module = Module(ctx => {
         req.query().get("namespace"),
         @common.page(req),
       )
-      { "items": items.map(repo => repo.path()), "has_more": has_more }
+      @v1.PageResponse::{ items: items.map(repo => repo.path()), has_more, }
     }),
   )
   ctx.post(
@@ -23,21 +23,9 @@ let repositories_api_module : @moonback.Module = Module(ctx => {
       let actor = @identity.authenticate_access_token(
         pool, write_token, "write",
       )
-      let body = api_body(req, ["owner", "name", "visibility"])
-      let repo : @domain.RepoId = {
-        owner: @common.field(body, "owner"),
-        name: @common.field(body, "name"),
-      }
-      @dto.repository_json(
-        @repository.create_empty_repository(
-          pool,
-          root,
-          actor,
-          repo,
-          @common.field(body, "visibility", fallback="private"),
-          addresses,
-          write_token~,
-        ),
+      let body : @v1.CreateRepositoryRequest = read_request(req)
+      @commands.create_repository(
+        pool, root, actor, addresses, write_token, body,
       )
     }),
   )
@@ -45,15 +33,13 @@ let repositories_api_module : @moonback.Module = Module(ctx => {
     "/repos/:owner/:repo",
     api_handler(req => {
       let (actor, repo, bound) = repository_api_token(pool, req, "read")
-      @dto.repository_json(
-        @repository.repository_details(
-          pool,
-          root,
-          actor,
-          repo,
-          addresses,
-          expected_id?=bound,
-        ),
+      @repository.repository_details(
+        pool,
+        root,
+        actor,
+        repo,
+        addresses,
+        expected_id?=bound,
       )
     }),
   )
@@ -62,26 +48,25 @@ let repositories_api_module : @moonback.Module = Module(ctx => {
     api_handler(req => {
       let token = api_bearer_token(req)
       let repo = @web_context.repo_param(req)
-      let body = api_body(
-        req,
-        ["name", "permission", "minutes"],
-        body_limit=4096,
-      )
-      let permission = @common.field(body, "permission")
+      let body : @v1.CreateRepositoryToken = read_request(req, body_limit=4096)
+      let permission = match body.permission {
+        Read => "read"
+        Write => "write"
+      }
       let issued = @identity.issue_repository_token(
         pool,
         token,
         repo,
-        @common.field(body, "name"),
+        body.name,
         permission,
-        @common.number(@common.field(body, "minutes")),
+        body.minutes.0,
       )
-      {
-        "id": issued.id.to_string(),
-        "token": issued.token,
-        "repository": repo.path(),
-        "permission": permission,
-        "expires_at": issued.expires_at,
+      @v1.IssuedRepositoryToken::{
+        id: @v1.ResourceId::new(issued.id),
+        token: issued.token,
+        repository: repo.path(),
+        permission: body.permission,
+        expires_at: @dto.timestamp(issued.expires_at),
       }
     }),
   )
@@ -95,9 +80,9 @@ let repositories_api_module : @moonback.Module = Module(ctx => {
         actor,
         @web_context.repo_param(req),
       )
-      {
-        "items": @collaboration.managed_branch_rules(pool, actor, scope).map(
-          @dto.branch_rule_json,
+      @v1.ListResponse::{
+        items: @collaboration.managed_branch_rules(pool, actor, scope).map(
+          @dto.branch_rule_response,
         ),
       }
     }),
@@ -121,33 +106,10 @@ let repositories_api_module : @moonback.Module = Module(ctx => {
           @web_context.repo_param(req),
         )
         let branch = branch_protection_target(req.search)
-        let fields = if protect {
-          api_body(req, [
-            "required_approvals", "allow_self_approval", "required_checks", "merge_queue",
-          ])
-        } else {
-          Map([])
-        }
-        let (approvals, self_approval, checks, merge_queue) = if protect {
-          @dto.branch_rule_requirements(fields)
-        } else {
-          (0L, false, [], None)
-        }
-        @collaboration.change_branch_rule(
-          pool,
-          root,
-          actor,
-          scope,
-          branch,
-          protect,
-          approvals,
-          allow_self_approval=self_approval,
-          checks~,
-          merge_queue~,
-          preserve_merge_queue=!fields.contains("merge_queue"),
-          write_token~,
+        let input = if protect { Some(read_request(req)) } else { None }
+        @commands.protect_branch(
+          pool, root, actor, scope, branch, write_token, input,
         )
-        { "branch": branch, "protected": protect }
       }),
     )
   }
@@ -156,7 +118,7 @@ let repositories_api_module : @moonback.Module = Module(ctx => {
     api_handler(req => {
       let (actor, scope, _) = repository_api_actor(pool, req, "read")
       let branch = branch_protection_target(req.search)
-      @dto.merge_queue_json(
+      @dto.merge_queue_response(
         branch,
         @collaboration.merge_queue_items(pool, scope, Some(actor), branch),
       )

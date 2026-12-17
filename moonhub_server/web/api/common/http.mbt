@@ -42,6 +42,8 @@ pub async fn json_body(
   req : @moonback.Request,
   allowed : Array[String],
   body_limit~ : Int32 = 65536,
+  preserve_number_repr~ : Bool = false,
+  allow_empty~ : Bool = false,
   on_read? : () -> Unit,
 ) -> Map[String, Json] {
   let mime = req.headers
@@ -50,7 +52,8 @@ pub async fn json_body(
     .split(";")
     .next()
     .unwrap_or("")
-  guard mime.trim().to_lower() == "application/json" else {
+  let is_json = mime.trim().to_lower() == "application/json"
+  guard allow_empty || is_json else {
     raise @domain.BadRequest(message="application/json required")
   }
   let bytes : Array[Byte] = []
@@ -72,7 +75,16 @@ pub async fn json_body(
     },
     error=@domain.BadRequest(message="request body timed out"),
   )
-  let json = @json.parse(@utf8.decode(Bytes::from_array(bytes))) catch {
+  if allow_empty && bytes.is_empty() {
+    return Map([])
+  }
+  if !is_json {
+    raise @domain.BadRequest(message="application/json required")
+  }
+  let json = @json.parse(
+    @utf8.decode(Bytes::from_array(bytes)),
+    preserve_number_repr~,
+  ) catch {
     _ => raise @domain.BadRequest(message="invalid UTF-8 JSON body")
   }
   guard json is Object(fields) else {

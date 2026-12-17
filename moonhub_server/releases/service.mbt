@@ -156,6 +156,7 @@ pub async fn Service::list(
   access : Access,
   page~ : Int32 = 1,
   per_page~ : Int32 = 30,
+  lookahead~ : Bool = false,
 ) -> Array[Release] {
   let repo = self.authorize(access, false)
   guard page >= 1 && page <= 100000 && per_page >= 1 && per_page <= 100 else {
@@ -169,7 +170,7 @@ pub async fn Service::list(
       params=[
         repo,
         drafts,
-        per_page.to_int64(),
+        (if lookahead { per_page + 1 } else { per_page }).to_int64(),
         ((page - 1) * per_page).to_int64(),
       ],
     )
@@ -327,7 +328,7 @@ pub async fn Service::create(
 ) -> Release {
   ignore(self.authorize(access, true))
   validate_text(title, 1024)
-  validate_text(body, 65536)
+  validate_text(body, @domain.MAX_RELEASE_BODY_BYTES)
   let actor = access.actor.unwrap()
   let id = @repository.with_repository_write(
     self.pool,
@@ -414,7 +415,7 @@ pub async fn Service::edit(
       let next_title = title.unwrap_or(before.title)
       let next_body = body.unwrap_or(before.body)
       validate_text(next_title, 1024)
-      validate_text(next_body, 65536)
+      validate_text(next_body, @domain.MAX_RELEASE_BODY_BYTES)
       let sha = if target is Some(target) {
         release_commit(self.root, access.repo, before.tag, target)
       } else {

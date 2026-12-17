@@ -1,29 +1,27 @@
 ///|
-fn mirror_json(mirror : @repository.PushMirror) -> Json raise {
+fn mirror_response(mirror : @repository.PushMirror) -> @v1.Mirror raise {
   {
-    "id": mirror.id.to_string(),
-    "version": mirror.version.to_string(),
-    "url": mirror.url,
-    "branch": mirror.branch.map(Json::string).unwrap_or(Json::null()),
-    "active": mirror.active,
-    "force_push": mirror.force_push,
-    "prune": mirror.prune,
-    "public_key": mirror.public_key,
-    "fingerprints": @repository.mirror_host_fingerprints(mirror.host_keys),
-    "host_check": mirror.host_check
-    .map(check => {
-      (
-        { "challenge": check.challenge, "fingerprints": check.fingerprints } :
-        Json)
-    })
-    .unwrap_or(Json::null()),
-    "status": mirror.status,
-    "attempts": mirror.attempts.to_string(),
-    "error": mirror.error,
-    "last_success_at": mirror.last_success_at
-    .map(Json::string)
-    .unwrap_or(Json::null()),
-    "next_attempt_at": mirror.next_attempt_at,
+    id: @v1.ResourceId::new(mirror.id),
+    version: @v1.Version::new(mirror.version),
+    url: mirror.url,
+    branch: Nullable(mirror.branch),
+    active: mirror.active,
+    force_push: mirror.force_push,
+    prune: mirror.prune,
+    public_key: mirror.public_key,
+    fingerprints: @repository.mirror_host_fingerprints(mirror.host_keys),
+    host_check: Nullable(
+      mirror.host_check.map(check => {
+        (
+          { challenge: check.challenge, fingerprints: check.fingerprints, } :
+          @v1.HostCheck)
+      }),
+    ),
+    status: mirror.status,
+    attempts: @v1.Count::new(mirror.attempts),
+    error: mirror.error,
+    last_success_at: Nullable(mirror.last_success_at.map(@dto.timestamp)),
+    next_attempt_at: @dto.timestamp(mirror.next_attempt_at),
   }
 }
 
@@ -36,7 +34,7 @@ let mirrors_api_module : @moonback.Module = Module(ctx => {
   let item = collection + "/:mirror"
   ctx.get(
     collection,
-    api_handler(req => {
+    api_handler(async fn(req) -> &ToJson {
       let (actor, can_write) = @identity.authenticate_account_reader(
         pool,
         api_bearer_token(req),
@@ -46,7 +44,7 @@ let mirrors_api_module : @moonback.Module = Module(ctx => {
         actor,
         @web_context.repo_param(req),
       )
-      { "items": mirrors.map(mirror_json), "can_write": can_write }
+      @v1.MirrorList::{ items: mirrors.map(mirror_response), can_write, }
     }),
   )
   for history in [false, true] {
@@ -56,7 +54,7 @@ let mirrors_api_module : @moonback.Module = Module(ctx => {
       } else {
         item
       },
-      api_handler(req => {
+      api_handler(async fn(req) -> &ToJson {
         let actor = api_actor(pool, req, "read")
         let repo = @web_context.repo_param(req)
         let id = @common.number(
@@ -64,20 +62,18 @@ let mirrors_api_module : @moonback.Module = Module(ctx => {
         )
         let mirror = @repository.push_mirror(pool, actor, repo, id)
         if !history {
-          return mirror_json(mirror)
+          return (mirror_response(mirror) : &ToJson)
         }
         let attempts = @repository.mirror_history(pool, actor, repo, id)
-        {
-          "items": attempts.map(attempt => {
+        @v1.ListResponse::{
+          items: attempts.map(attempt => {
             (
               {
-                "status": attempt.status,
-                "error": attempt.error,
-                "started_at": attempt.started_at,
-                "completed_at": attempt.completed_at
-                .map(Json::string)
-                .unwrap_or(Json::null()),
-              } : Json)
+                status: attempt.status,
+                error: attempt.error,
+                started_at: @dto.timestamp(attempt.started_at),
+                completed_at: Nullable(attempt.completed_at.map(@dto.timestamp)),
+              } : @v1.MirrorAttempt)
           }),
         }
       }),
@@ -90,80 +86,68 @@ let mirrors_api_module : @moonback.Module = Module(ctx => {
       } else {
         collection
       },
-      api_handler(req => {
+      api_handler(async fn(req) -> &ToJson {
         let write_token = api_bearer_token(req)
         let actor = @identity.authenticate_access_token(
           pool, write_token, "write",
         )
         let repo = @web_context.repo_param(req)
-        let allowed = ["url", "branch", "active", "force_push", "prune"]
-        let current = if updating {
-          allowed.push("version")
+        let (id, version, url, branch, active, force_push, prune) = if updating {
           let id = @common.number(
             @web_context.required_param(req, "mirror", "mirror"),
           )
-          Some(@repository.push_mirror(pool, actor, repo, id))
-        } else {
-          ignore(@repository.require_mirror_manager(pool, actor, repo))
-          None
-        }
-        let fields = api_body(req, allowed)
-        // Partial updates must inherit fields from the client's exact version.
-        // The save repeats this check under the mirror lock.
-        if current is Some(saved) {
-          guard @common.number(@common.field(fields, "version")) ==
-            saved.version else {
+          let saved = @repository.push_mirror(pool, actor, repo, id)
+          let input : @v1.EditMirror = read_request(req)
+          // Inherit settings from the observed version. Save checks it again under lock.
+          guard input.version.0 == saved.version else {
             raise @domain.BadRequest(
               message="mirror changed or was removed; reload before saving",
             )
           }
-          guard fields.length() > 1 else {
-            raise @domain.BadRequest(
-              message="at least one mirror setting required",
-            )
-          }
-        }
-        let branch = match fields.get("branch") {
-          None => current.bind(m => m.branch)
-          Some(Null) => None
-          Some(String(name)) => Some(name)
-          _ =>
-            raise @domain.BadRequest(message="branch must be a string or null")
+          (
+            saved.id,
+            saved.version,
+            input.url.unwrap_or(saved.url),
+            input.branch.unwrap_or(Nullable(saved.branch)).0,
+            input.active.unwrap_or(saved.active),
+            input.force_push.unwrap_or(saved.force_push),
+            input.prune.unwrap_or(saved.prune),
+          )
+        } else {
+          ignore(@repository.require_mirror_manager(pool, actor, repo))
+          let input : @v1.CreateMirror = read_request(req)
+          (
+            0L,
+            0L,
+            input.url,
+            input.branch.bind(b => b.0),
+            input.active.unwrap_or(false),
+            input.force_push.unwrap_or(false),
+            input.prune.unwrap_or(false),
+          )
         }
         let id = @repository.save_push_mirror(
           pool,
           root,
           actor,
           repo,
-          current.map(m => m.id).unwrap_or(0L),
-          current.map(m => m.version).unwrap_or(0L),
-          @common.field(fields, "url", fallback?=current.map(m => m.url)),
-          @common.bool_field(
-            fields,
-            "active",
-            current.map(m => m.active).unwrap_or(false),
-          ),
-          @common.bool_field(
-            fields,
-            "force_push",
-            current.map(m => m.force_push).unwrap_or(false),
-          ),
-          @common.bool_field(
-            fields,
-            "prune",
-            current.map(m => m.prune).unwrap_or(false),
-          ),
+          id,
+          version,
+          url,
+          active,
+          force_push,
+          prune,
           branch?,
           write_token~,
         )
-        mirror_json(@repository.push_mirror(pool, actor, repo, id))
+        mirror_response(@repository.push_mirror(pool, actor, repo, id))
       }),
     )
   }
   for action in ["initialize-host", "confirm-host", "sync", "delete"] {
     ctx.post(
       item + "/" + action,
-      api_handler(req => {
+      api_handler(async fn(req) -> &ToJson {
         let write_token = api_bearer_token(req)
         let actor = @identity.authenticate_access_token(
           pool, write_token, "write",
@@ -173,15 +157,13 @@ let mirrors_api_module : @moonback.Module = Module(ctx => {
         let id = @common.number(
           @web_context.required_param(req, "mirror", "mirror"),
         )
-        let body = api_body(
-          req,
-          if action == "confirm-host" {
-            ["version", "challenge"]
-          } else {
-            ["version"]
-          },
-        )
-        let version = @common.number(@common.field(body, "version"))
+        let (version, challenge) = if action == "confirm-host" {
+          let body : @v1.ConfirmMirrorHost = read_request(req)
+          (body.version.0, body.challenge)
+        } else {
+          let body : @v1.VersionRequest = read_request(req)
+          (body.version.0, "")
+        }
         match action {
           "initialize-host" =>
             @repository.initialize_mirror_host(
@@ -202,7 +184,7 @@ let mirrors_api_module : @moonback.Module = Module(ctx => {
               repo,
               id,
               version,
-              @common.field(body, "challenge"),
+              challenge,
               write_token~,
             )
           _ =>
@@ -218,9 +200,9 @@ let mirrors_api_module : @moonback.Module = Module(ctx => {
             )
         }
         if action == "delete" {
-          { "ok": true }
+          (@v1.Acknowledgement::{ ok: true, } : &ToJson)
         } else {
-          mirror_json(@repository.push_mirror(pool, actor, repo, id))
+          mirror_response(@repository.push_mirror(pool, actor, repo, id))
         }
       }),
     )

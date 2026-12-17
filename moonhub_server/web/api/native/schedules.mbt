@@ -10,22 +10,22 @@ let schedules_api_module : @moonback.Module = Module(ctx => {
         api_actor(pool, req, "read"),
         @web_context.repo_param(req),
       )
-      { "enabled": enabled, "last_error": error }
+      @v1.Schedule::{ enabled, last_error: Nullable(@dto.nonempty(error)), }
     }),
   )
   ctx.post(
     "/repos/:owner/:repo/schedules",
     api_handler(req => {
       let actor = api_actor(pool, req, "execute")
-      let body = api_body(req, ["enabled"])
+      let body : @v1.SetSchedule = read_request(req)
       @pipeline.set_scheduled_runs(
         pool,
         root,
         actor,
         @web_context.repo_param(req),
-        @common.bool_field(body, "enabled", false),
+        body.enabled.unwrap_or(false),
       )
-      { "ok": true }
+      @v1.Acknowledgement::{ ok: true, }
     }),
   )
 })

@@ -142,16 +142,16 @@ async function main() {
   assert.deepEqual(cli(['repo', 'log', '--ref', reviewHead], reader).items.map(item => item.sha), [source, initial]);
   git(['update-ref', 'refs/heads/feature', source, initial]);
   const ruleFile = path.join(temp, 'branch-policy.json');
-  const rule = { required_approvals: '1', allow_self_approval: false, required_checks: ['.github/workflows/build.yml'] };
+  const rule = { required_approvals: '1', allow_self_approval: false, required_checks: [{ kind: 'workflow', workflow: '.github/workflows/build.yml' }] };
   fs.writeFileSync(ruleFile, JSON.stringify(rule));
   const setRule = ['branch-protection', 'set', 'release/stable', '--rules-file', ruleFile];
   assert.equal(JSON.parse(cli(setRule, reader, 1).stderr).error.code, 'forbidden');
   assert.deepEqual(cli(setRule), { branch: 'release/stable', protected: true });
-  assert.deepEqual(cli(['branch-protection', 'list'], reader).items, [{ branch: 'release/stable', ...rule }]);
+  assert.deepEqual(cli(['branch-protection', 'list'], reader).items, [{ branch: 'release/stable', merge_queue: null, ...rule }]);
   const replacement = { required_approvals: '0', allow_self_approval: true, required_checks: [] };
   fs.writeFileSync(ruleFile, JSON.stringify(replacement));
   cli(setRule);
-  assert.deepEqual(cli(['branch-protection', 'list'], reader).items, [{ branch: 'release/stable', ...replacement }]);
+  assert.deepEqual(cli(['branch-protection', 'list'], reader).items, [{ branch: 'release/stable', merge_queue: null, ...replacement }]);
   assert.deepEqual(cli(['branch-protection', 'remove', 'release/stable']), { branch: 'release/stable', protected: false });
   assert.deepEqual(cli(['branch-protection', 'list'], reader).items, []);
   const delegated = path.join(temp, 'delegated.token');
@@ -161,7 +161,66 @@ async function main() {
   assert.match(fs.readFileSync(delegated, 'utf8'), /^mhr_[a-f0-9]{64}\n$/);
   assert.equal(cli(['repo', 'file', 'README.md', '--ref', source], delegated).content, 'feature\n');
   assert.equal(JSON.parse(cli(['auth', 'status'], delegated, 1).stderr).error.code, 'unauthorized');
-  if (process.argv.includes('--repository-only')) {
+  if (process.argv.includes('--contract-only') || process.argv.includes('--repository-only')) {
+    cli(['issue', 'create', '--title', 'Activity']);
+    const fixture = new PostgresFixture(database);
+    try {
+      for (const [command, table, parent] of [['issue', 'issue_activity', 'issue'], ['mr', 'merge_activity', 'merge_request']]) {
+        const view = [command, 'view', '1'];
+        const initial = cli(view).activity.length;
+        fixture.exec(`INSERT INTO ${table}(${parent}_id, actor_id, kind, body)
+          SELECT id, author_id, 'comment', 'page-' || n FROM ${parent}
+          CROSS JOIN generate_series(1, ${51 - initial}) n WHERE number = 1`);
+        const first = cli(view);
+        const second = cli([...view, '--page', '2']);
+        assert.deepEqual([first.activity.length, first.has_more, second.activity.length, second.has_more], [50, true, 1, false]);
+        const all = [...first.activity, ...second.activity];
+        assert.equal(new Set(all.map(a => JSON.stringify(a))).size, 51);
+      }
+      const run = cli(['ci', 'run', '--branch', 'main', '--workflow', '.github/workflows/build.yml'], execute);
+      cli(['ci', 'cancel', run.number], execute);
+      fixture.exec(`INSERT INTO pipeline_run(repository_id,number,requested_by_user_id,workflow_path,workflow_name,
+        source_branch,commit_sha,source_ref,definition_version,workflow_source,definition_json,status,conclusion,context_json)
+        SELECT repository_id,n,requested_by_user_id,workflow_path,workflow_name,source_branch,commit_sha,
+        source_ref || '-' || n,definition_version,workflow_source,definition_json,status,conclusion,
+        jsonb_set(context_json::jsonb,'{variables}',jsonb_build_object('A',repeat('x',45000),'B',repeat('y',45000)))::text
+        FROM pipeline_run CROSS JOIN generate_series(2,51) n WHERE number=1`);
+      const compact = cli(['ci', 'list']);
+      const last = cli(['ci', 'list', '--page', '2']);
+      assert.deepEqual(compact.items.map(item => item.number), Array.from({ length: 50 }, (_, i) => String(51 - i)));
+      assert.ok(compact.has_more && compact.items.every(item => !('context' in item)));
+      assert.deepEqual(last.items.map(item => item.number), ['1']);
+      assert.equal(last.has_more, false);
+      assert.equal(cli(['ci', 'view', '51']).run.context.variables.A.length, 45000);
+      for (const query of ['', '?view=full']) {
+        const response = await fetch(base + '/-/api/v1/repos/root/demo/runs' + query,
+          { headers: { Authorization: 'Bearer ' + fs.readFileSync(reader, 'utf8').trim() } });
+        const text = await response.text();
+        assert.ok(Buffer.byteLength(text) > 4194304);
+        assert.equal(JSON.parse(text).items[49].context.variables.B.length, 45000);
+      }
+      const escaped = path.join(temp, 'escaped.txt');
+      fs.writeFileSync(escaped, '\x01'.repeat(16384));
+      const secret = ['secret', 'set', 'FIXTURE', '--branch', 'main', '--workflow', '.github/workflows/build.yml'];
+      const saved = cli([...secret, '--version', '0', '--body-file', escaped]);
+      cli([...secret, '--version', saved.version]);
+      assert.ok(fixture.prepare("SELECT value FROM repository_secret WHERE name='FIXTURE'").all()[0].value === fs.readFileSync(escaped, 'utf8'));
+      fs.writeFileSync(escaped, '\x01'.repeat(65536));
+      const draft = cli(['release', 'create', 'v0.1', '--target', 'main', '--body-file', escaped]);
+      assert.ok(draft.body === fs.readFileSync(escaped, 'utf8'));
+      fs.appendFileSync(escaped, 'a');
+      cli(['release', 'create', 'v0.2', '--target', 'main', '--body-file', escaped], write, 2);
+      const rejected = await fetch(base + '/-/api/v1/repos/root/demo/releases', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + fs.readFileSync(write, 'utf8').trim(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tag: 'v0.2', target: 'main', body: fs.readFileSync(escaped, 'utf8') }),
+      });
+      assert.equal(rejected.status, 400);
+      assert.match((await rejected.json()).error.message, /invalid release text/);
+      console.log('Native v1 activity pages, compact runs, escaped release and secret writes passed.');
+    } finally { fixture.close(); }
+    if (process.argv.includes('--contract-only')) return;
+
     await repositoryAcceptance(base, cliEnv, write, tokenFile);
     return;
   }
@@ -172,14 +231,14 @@ async function main() {
   cli(['issue', 'edit', '1', '--title', 'Renamed CLI', '--edit-version', '1']);
   const edited = cli(['issue', 'view', '1']).issue;
   assert.equal(edited.description, fs.readFileSync(body, 'utf8'));
-  assert.equal(edited.assignee_id, '1');
+  assert.equal(edited.assignee.id, '1');
   const emptyBody = path.join(temp, 'empty.md');
   fs.writeFileSync(emptyBody, '');
   cli(['issue', 'edit', '1', '--edit-version', edited.edit_version, '--body-file', emptyBody, '--assignee', '0']);
   const cleared = cli(['issue', 'view', '1']).issue;
   assert.equal(cleared.title, 'Renamed CLI');
   assert.equal(cleared.description, '');
-  assert.equal(cleared.assignee_id, '0');
+  assert.equal(cleared.assignee, null);
   cli(['issue', 'close', '1', '--edit-version', cleared.edit_version]);
   assert.equal(cli(['issue', 'view', '1']).issue.status, 'closed');
   assert.equal(mr.number, '1');
@@ -187,6 +246,13 @@ async function main() {
   assert.equal(cli(['mr', 'list']).items.length, 1);
   const allDiff = cli(['mr', 'diff', '1', '--version', '1']);
   assert.ok(allDiff.patch.includes('+feature'));
+  const structuredDiff = ['mr', 'diff', '1', '--version', '1', '--format', 'structured'];
+  const manifest = cli(structuredDiff);
+  assert.equal(manifest.protocol, 'moonhub-diff/1');
+  const fileDiff = cli([...structuredDiff, '--file-id', manifest.files[0].id]);
+  assert.equal(fileDiff.file.id, manifest.files[0].id);
+  assert.equal(fileDiff.error, null);
+  assert.ok(fileDiff.document.sections.length);
   assert.equal(allDiff.comparison, 'all');
   assert.equal(allDiff.commit_sha, null);
   const commitDiff = cli(['mr', 'diff', '1', '--version', '1', '--commit', source]);
@@ -330,7 +396,8 @@ async function main() {
   await page.reload();
   assert.equal(await firstThread.locator('textarea[name=body]').inputValue(), 'Draft for the first thread');
   assert.equal(await secondThread.locator('textarea[name=body]').inputValue(), 'Draft for the second thread');
-  await secondThread.locator('.discussion-reply > summary').click();
+  // Restoring a draft opens its reply form. Clicking the summary would close it.
+  assert.equal(await secondThread.locator('details.discussion-reply').evaluate(element => element.open), true);
   await secondThread.getByRole('button', { name: 'Send reply', exact: true }).click();
   await page.waitForURL(/discussion=.*#comment-/);
   assert.equal(await page.locator('#discussion-' + uiThread).getByText('Draft for the second thread', { exact: true }).isVisible(), true);

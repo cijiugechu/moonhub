@@ -1,5 +1,7 @@
 # REST API contracts and namespace policy
 
+See the [native API migration guide](native-contract-migration.md) for CLI 0.3.0 and the corresponding server changes.
+
 MoonHub assembles two independent REST applications. They share business
 services, repository authorization and locks; they do not alias each other.
 
@@ -21,8 +23,26 @@ must be a canonical decimal integer from 1 through 100000; `per_page` must be
 from 1 through 100. Values are validated as Int64 before conversion to Int32,
 so values such as `4294967297` cannot wrap into a valid page or page size.
 Invalid or overflowing inputs use each protocol's validation status and error
-format above. Native lists retain their `items` envelope; GitHub lists retain
+format above. Native release lists include `items` and `has_more`; GitHub lists retain
 their array and next-page `Link` header.
+
+## Native collaboration writes
+
+Omitting repository visibility creates a private repository. Issue and MR
+descriptions default to an empty string on creation. MRs default to ready for
+review (`draft: false`). Edits preserve omitted fields. An empty description
+clears the text. For issue assignment, omit `assignee` to keep the current
+value, send `null` to clear it or send a positive decimal ID string to assign.
+
+Send `version` and `body` to the MR comment action. Only the review action
+accepts `decision`, and its optional `body` defaults to an empty string.
+An inline comment also requires `path`, `side` and `start_line`. The end line
+defaults to the start. Structured diff options require the complete tuple of
+`document_id`, `file_id` and `hunk_id`.
+
+Branch protection updates preserve an omitted `merge_queue`. Send `null` to
+disable it or an object to configure it. An empty object enables the default
+policy. Queue numbers accept positive integers and decimal strings.
 
 ## Native v1 route inventory
 
@@ -57,6 +77,46 @@ Job Git is a separate binary protocol carried on native platform paths. It
 requires a live repository-bound job credential with `contents: write`, not an
 account token, and retains protected-ref checks and execution reauthorization.
 It is unavailable under v3.
+
+`GET R/runs` and `GET R/runs?view=full` return full runs with `context`.
+Use `view=compact` to omit that field and retain the identity, workflow,
+branch, commit, creation time, status and conclusion. Both views return
+`items` and `has_more` in descending run number order. Other views return 400.
+`GET R/runs/NUMBER` includes context. Reruns accept an optional boolean
+`failed_only` that defaults to false.
+
+Run details expose `status`, nullable `conclusion` and, for jobs, nullable
+`actual_conclusion`, `attempt_id` and `scheduling_error`. Log chunks identify
+the step with `step`. [Browser polling](pipelines.md) shares these fields.
+
+Pipeline writes use the shared v1 request types and reject unknown fields.
+Manual run creation uses the shared dispatch decoder to preserve numeric literals.
+
+| Request | Wire rules |
+|---|---|
+| `SetDependencyGrant` | Send `kind`, `target`, `ref` and `version`. Credential may be omitted or null. Deletion defaults to false. |
+| `SetEnvironment` | Send `version` and `reviewers`. Only creation (version `"0"`) permits omitting `environment_id`. Reviewer IDs accept positive safe integers as well as canonical decimal strings and serialize as strings. |
+| `DeleteEnvironment` | Send `environment_id` and a positive version string. |
+| `SetEnvironmentValue` | Send `environment_id`, `version` and `value`. A null value deletes the variable or secret. |
+| `DeploymentReviewRequest` | Send `environment_id`, positive `policy_version` and `decision`. |
+| `RepositoryDispatch` | Send `event_type`. Omitted `client_payload` and `request_id` default to an empty object and empty string respectively. Neither accepts null. |
+| `SetSchedule` | Omitted `enabled` defaults to false. |
+
+Run lists and the `activity` in `GET R/issues/NUMBER` and `GET R/mrs/NUMBER`
+accept a canonical decimal `page` from 1 through 100000, defaulting to 1.
+Each page contains up to 50 entries. Follow `has_more` to continue.
+
+Native writes reject unknown fields. Webhook creation rejects `version`.
+Edits and deletes require a positive version string. Ping and redelivery
+accept an empty body or `{}`. See [webhooks](webhooks.md).
+
+Native release creation allows a 512 KiB JSON request for up to 65,536
+UTF-8 bytes of release text. Secret writes allow a 128 KiB request for up to
+16,384 UTF-8 bytes of value. These request limits include JSON escaping.
+Neither value can contain NUL. Secret creation requires a nonempty value.
+Omit it on update to keep the saved value. An explicit empty string or
+`null` is invalid. Variables accept empty strings. Use version `"0"` to
+create a variable or secret and a positive version to update or delete it.
 
 Native release creation accepts `tag`, `target`, `title`, `body`, `draft`,
 `prerelease`, `latest`; creation defaults to a draft. Publication accepts

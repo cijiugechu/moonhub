@@ -6,7 +6,7 @@ import {
 }
 
 // Values
-pub const CLI_VERSION : String = "0.2.0"
+pub const CLI_VERSION : String = "0.3.0"
 
 pub async fn execute(ArrayView[String]) -> Int32
 
@@ -24,6 +24,7 @@ pub suberror CliError {
   Rejected(Int32, String, String)
   InvalidResponse
   InvalidHttpResponse(Int32)
+  ResponseTooLarge(Int32)
   TimedOut
   WatchTimedOut
   StaleWatchVersion

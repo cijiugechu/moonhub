@@ -1,4 +1,14 @@
 ///|
+priv enum SettingOperation {
+  VariableList
+  VariableSet
+  VariableDelete
+  SecretList
+  SecretSet
+  SecretDelete
+}
+
+///|
 fn variable_command() -> @argparse.Command {
   let name = @argparse.PositionArg(
     "name",
@@ -138,57 +148,85 @@ async fn run_setting(
   token : String,
   allow_http~ : Bool,
 ) -> Unit {
-  let (path, body) : (String, Json?) = match (group, action) {
-    ("variable", "list") => ("\{base}/variables", None)
-    ("variable", "set") => {
-      let name = required(options, "name")
-      let version = required(options, "version")
-      (
-        "\{base}/variables/\{escape(name)}",
-        Some({
-          "value": read_variable_value(required(options, "body-file")),
-          "version": if version == "0" {
-            "0"
-          } else {
-            decimal(version)
-          },
-        }),
-      )
-    }
-    ("variable", "delete") =>
-      (
-        "\{base}/variables/\{escape(required(options, "name"))}/delete",
-        Some({ "version": decimal(required(options, "version")) }),
-      )
-    ("secret", "list") => ("\{base}/secrets", None)
-    ("secret", "set") => {
-      let name = required(options, "name")
-      let version = required(options, "version")
-      let fields : Map[String, Json] = {
-        "branch": Json(required(options, "branch")),
-        "workflow": Json(required(options, "workflow")),
-        "version": Json(if version == "0" { "0" } else { decimal(version) }),
-      }
-      if option(options, "body-file") is Some(file) {
-        fields["value"] = Json(
-          read_text_input(file, 16384L, "secret --body-file"),
-        )
-      }
-      ("\{base}/secrets/\{escape(name)}", Some(Json::object(fields)))
-    }
-    ("secret", "delete") =>
-      (
-        "\{base}/secrets/\{escape(required(options, "name"))}/delete",
-        Some({ "version": decimal(required(options, "version")) }),
-      )
+  let operation : SettingOperation = match (group, action) {
+    ("variable", "list") => VariableList
+    ("variable", "set") => VariableSet
+    ("variable", "delete") => VariableDelete
+    ("secret", "list") => SecretList
+    ("secret", "set") => SecretSet
+    ("secret", "delete") => SecretDelete
     _ => raise Invalid("unsupported command")
   }
-  request_and_render(
-    server,
-    token,
-    path,
-    body,
-    allow_http~,
-    json=options.flags.get("json").unwrap_or(false),
-  )
+  let (path, body) : (String, Json?) = match operation {
+    VariableList => ("\{base}/variables", None)
+    VariableSet => {
+      let name = required(options, "name")
+      let input : @v1.SetVariable = {
+        version: contract_option(options, "version"),
+        value: read_variable_value(required(options, "body-file")),
+      }
+      ("\{base}/variables/\{escape(name)}", Some(ToJson::to_json(input)))
+    }
+    VariableDelete =>
+      (
+        "\{base}/variables/\{escape(required(options, "name"))}/delete",
+        Some(
+          ToJson::to_json(@v1.VersionRequest::{
+            version: contract_option(options, "version"),
+          }),
+        ),
+      )
+    SecretList => ("\{base}/secrets", None)
+    SecretSet => {
+      let name = required(options, "name")
+      let input : @v1.SetSecret = {
+        version: contract_option(options, "version"),
+        branch: required(options, "branch"),
+        workflow: required(options, "workflow"),
+        value: if option(options, "body-file") is Some(file) {
+          Some(read_text_input(file, 16384L, "secret --body-file"))
+        } else {
+          None
+        },
+      }
+      guard @v1.WriteRequest::validate(input) else {
+        raise Invalid(
+          "a non-empty secret value is required on creation and when supplied",
+        )
+      }
+      ("\{base}/secrets/\{escape(name)}", Some(ToJson::to_json(input)))
+    }
+    SecretDelete =>
+      (
+        "\{base}/secrets/\{escape(required(options, "name"))}/delete",
+        Some(
+          ToJson::to_json(@v1.VersionRequest::{
+            version: contract_option(options, "version"),
+          }),
+        ),
+      )
+  }
+  let response = request(server, token, path, body, allow_http~)
+  let result = match operation {
+    SecretDelete => OutputPolicy::SecretDeleted(response).prepare()
+    SecretList => OutputPolicy::SecretList(response).prepare()
+    SecretSet => OutputPolicy::Secret(response).prepare()
+    VariableDelete => {
+      require_acknowledgement(response)
+      response
+    }
+    VariableList => {
+      ignore((decode_response(response) : @v1.ListResponse[@v1.Variable]))
+      response
+    }
+    VariableSet => {
+      ignore((decode_response(response) : @v1.Variable))
+      response
+    }
+  }
+  if operation is (SecretList | VariableList) {
+    print_json_items(result, options.flags.get("json").unwrap_or(false))
+  } else {
+    println(result.stringify())
+  }
 }

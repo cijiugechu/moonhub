@@ -1,11 +1,11 @@
 ///|
-fn hook_json(hook : @webhooks.Hook) -> Json {
+fn hook_response(hook : @webhooks.Hook) -> @v1.Hook raise {
   {
-    "id": hook.id.to_string(),
-    "url": hook.url,
-    "events": hook.events.split(",").map(v => v.to_owned()).collect(),
-    "active": hook.active,
-    "version": hook.version.to_string(),
+    id: @v1.ResourceId::new(hook.id),
+    url: hook.url,
+    events: hook.events.split(",").map(v => v.to_owned()).collect(),
+    active: hook.active,
+    version: @v1.Version::new(hook.version),
   }
 }
 
@@ -17,9 +17,9 @@ let webhooks_api_module : @moonback.Module = Module(ctx => {
     "/repos/:owner/:repo/hooks",
     api_handler(req => {
       let actor = api_actor(pool, req, "read")
-      {
-        "items": @webhooks.list_hooks(pool, actor, @web_context.repo_param(req)).map(
-          hook_json,
+      @v1.ListResponse::{
+        items: @webhooks.list_hooks(pool, actor, @web_context.repo_param(req)).map(
+          hook_response,
         ),
       }
     }),
@@ -35,33 +35,22 @@ let webhooks_api_module : @moonback.Module = Module(ctx => {
         let actor = api_actor(pool, req, "write")
         let repo = @web_context.repo_param(req)
         ignore(@webhooks.require_manager(pool, actor, repo))
-        let fields = api_body(req, [
-          "url", "secret", "events", "active", "version",
-        ])
-        let id = if updating {
-          @common.number(@web_context.required_param(req, "hook", "webhook"))
+        let (id, expected, url, secret, events, active) = if updating {
+          let id = @common.number(
+            @web_context.required_param(req, "hook", "webhook"),
+          )
+          let input : @v1.EditWebhook = read_request(req)
+          (
+            id,
+            input.version.0,
+            input.url,
+            input.secret,
+            input.events,
+            input.active,
+          )
         } else {
-          0L
-        }
-        let expected = if updating {
-          @common.number(@common.field(fields, "version"))
-        } else {
-          0L
-        }
-        guard fields.get("events") is Some(Array(events)) else {
-          raise @domain.BadRequest(message="events array required")
-        }
-        let events = events.map(event => {
-          match event {
-            String(value) => value
-            _ => raise @domain.BadRequest(message="event names must be strings")
-          }
-        })
-        let active = match fields.get("active") {
-          None => true
-          Some(True) => true
-          Some(False) => false
-          _ => raise @domain.BadRequest(message="active must be boolean")
+          let input : @v1.CreateWebhook = read_request(req)
+          (0L, 0L, input.url, input.secret, input.events, input.active)
         }
         let id = @webhooks.save_hook(
           pool,
@@ -69,13 +58,13 @@ let webhooks_api_module : @moonback.Module = Module(ctx => {
           repo,
           id,
           expected,
-          @common.field(fields, "url"),
-          @common.field(fields, "secret", fallback=""),
+          url,
+          secret.unwrap_or(""),
           events,
-          active,
+          active.unwrap_or(true),
           policy,
         )
-        hook_json(@webhooks.get_hook(pool, actor, repo, id))
+        hook_response(@webhooks.get_hook(pool, actor, repo, id))
       }),
     )
   }
@@ -89,23 +78,30 @@ let webhooks_api_module : @moonback.Module = Module(ctx => {
         @web_context.repo_param(req),
         @common.number(@web_context.required_param(req, "hook", "webhook")),
         page=@common.page(req),
+        lookahead=true,
       )
-      {
-        "items": rows.map(d => {
+      @v1.PageResponse::{
+        items: rows[:Int32::min(50, rows.length())].map(d => {
           (
             {
-              "id": d.id.to_string(),
-              "event_id": d.event_id.to_string(),
-              "event": d.kind,
-              "status": d.status,
-              "attempts": d.attempts.to_string(),
-              "response_code": d.response_code.to_string(),
-              "error": d.error,
-              "created_at": d.created_at,
-              "next_attempt_at": d.next_attempt_at,
-            } : Json)
+              id: @v1.ResourceId::new(d.id),
+              event_id: @v1.ResourceId::new(d.event_id),
+              event: d.kind,
+              status: d.status,
+              attempts: @v1.Count::new(d.attempts),
+              response_code: Nullable(
+                if d.response_code == 0L {
+                  None
+                } else {
+                  Some(@v1.Count::new(d.response_code))
+                },
+              ),
+              error: d.error,
+              created_at: @dto.timestamp(d.created_at),
+              next_attempt_at: @dto.timestamp(d.next_attempt_at),
+            } : @v1.Delivery)
         }),
-        "has_more": rows.length() == 50,
+        has_more: rows.length() > 50,
       }
     }),
   )
@@ -124,14 +120,16 @@ let webhooks_api_module : @moonback.Module = Module(ctx => {
   ctx.post(
     "/repos/:owner/:repo/hooks/:hook/deliveries/:delivery/redeliver",
     api_handler(req => {
+      let actor = api_actor(pool, req, "write")
+      let _ : @v1.EmptyRequest = read_request(req, allow_empty=true)
       @webhooks.redeliver(
         pool,
-        api_actor(pool, req, "write"),
+        actor,
         @web_context.repo_param(req),
         @common.number(@web_context.required_param(req, "hook", "webhook")),
         @common.number(@web_context.required_param(req, "delivery", "delivery")),
       )
-      { "ok": true }
+      @v1.Acknowledgement::{ ok: true, }
     }),
   )
   for action in ["ping", "delete"] {
@@ -144,18 +142,13 @@ let webhooks_api_module : @moonback.Module = Module(ctx => {
           @web_context.required_param(req, "hook", "webhook"),
         )
         if action == "delete" {
-          let body = api_body(req, ["version"])
-          @webhooks.delete_hook(
-            pool,
-            actor,
-            repo,
-            id,
-            @common.number(@common.field(body, "version")),
-          )
+          let body : @v1.VersionRequest = read_request(req)
+          @webhooks.delete_hook(pool, actor, repo, id, body.version.0)
         } else {
+          let _ : @v1.EmptyRequest = read_request(req, allow_empty=true)
           @webhooks.ping(pool, actor, repo, id)
         }
-        { "ok": true }
+        @v1.Acknowledgement::{ ok: true, }
       }),
     )
   }

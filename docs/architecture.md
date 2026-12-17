@@ -11,6 +11,8 @@ executable. The CLI does not depend on server or runner modules.
 
 | Package | Owns |
 | --- | --- |
+| `moonhub_shared/dispatch` | Manual run requests and bounded dispatch inputs and jobs shared by CLI, Native API, MCP and pipeline forms (Core only) |
+| `moonhub_shared/api/v1` | Versioned CLI, REST and MCP requests and responses (Core only) |
 | `moonhub_shared/domain` | Shared account/repository identities, name and path validation, public errors and diagnostic redaction |
 | `moonhub_shared/diff/protocol` | Shared versioned diff worker/data protocol and resource limits |
 | `moonhub_runner_protocol/pipeline/*` | Action, environment and runner wire protocols shared with server services |
@@ -46,11 +48,12 @@ executable. The CLI does not depend on server or runner modules.
 | `moonhub_runner_protocol/pipeline/protocol` | Versioned runner request/response types and limits; no database or HTTP dependency |
 | `ssh` | SSH keys, authentication, Git transport and trusted receive hook entry points |
 | `web` | Application composition, dependency providers and server lifecycle |
-| `web/api/native` | Complete native v1 REST module, native credentials, DTOs, attachment Markdown and HTTP tests |
+| `web/api/native` | Native v1 routes, credentials, typed request decoding, body limits and HTTP tests |
 | `web/api/github` | Complete GitHub v3 REST module and bounded GraphQL module, compatibility credentials, DTOs, URLs and HTTP tests |
 | `web/api/common` | Bounded JSON reads, field/number/header parsing, response commitment tracking and bare router misses; protocol policy is injected |
 | `web/git_http` | Git Smart HTTP discovery and RPC, Basic token authentication, and bounded transfers |
-| `web/dto` | Shared REST/MCP business-object JSON serialization; no direct Moonback, HTTP or database dependency |
+| `web/commands` | Typed repository, protection, issue and MR writes shared by REST and MCP |
+| `web/dto` | Shared REST, MCP and browser pipeline serialization; no direct Moonback, HTTP or database dependency |
 | `web/pipeline_api` | Runner machine API, Artifact/Cache RPC, Blob and OIDC HTTP endpoints and execution integration tests |
 | `web/mcp` | Stateless MCP 2026-07-28 HTTP transport, tool catalog, business-service adapters and HTTP tests |
 | `web/context` | Typed dependency keys, request/session context, authentication, CSRF and request validation |
@@ -74,6 +77,7 @@ web/
     native/
     github/
     common/
+  commands/
   dto/
   pipeline_api/
   ui/
@@ -104,7 +108,13 @@ initialization](../db/README.md).
 
 ## Dependency Direction
 
-`moonhub_shared` exports `domain`, `diff/protocol` and `filelock`. `moonhub`
+Shared's `domain`, `api/v1`, `dispatch` and `diff/protocol` packages support native,
+Wasm, Wasm GC and JavaScript. Only `filelock` requires native. The browser's
+`web/client` ESM entry exports attachment rules from `domain` and diff settings
+from `diff/protocol`. The server checks image signatures independently of the
+browser's MIME hint.
+
+`moonhub_shared` exports `api/v1`, `dispatch`, `domain`, `diff/protocol` and `filelock`. `moonhub`
 depends on shared. `moonhub_server` uses shared types, runner protocols and
 `moonhub_runner` provider services. The server launches the standalone runner
 for job execution instead of embedding its runtime commands.
@@ -118,7 +128,7 @@ depend on shared `domain`; `gitops` also uses `filelock`. `identity` and
 `collaboration` builds on repository authorization. `ssh` uses repository and
 collaboration services. `web` is the outer application adapter.
 
-`pipeline/workflow` depends only on `pipeline/actions`, `pipeline/environment`,
+`pipeline/workflow` depends only on `dispatch`, `pipeline/actions`, `pipeline/environment`,
 `moonbit-community/yaml` and core packages. Protocol, provider and runtime share
 the environment package without Web dependencies. The runner runtime owns task
 execution. The runner module owns provider/controller lifecycle and composes the
@@ -452,9 +462,26 @@ middleware and Runner credentials. Identity owns scoped, expiring access tokens;
 mutations reuse business services and repository locks. The API never implicitly
 authorizes code execution when creating an MR with a collaboration write token.
 
+The CLI and Native handlers use `moonhub_shared/api/v1` for JSON write types,
+allowed fields and protocol validation. Manual CI dispatch uses
+`moonhub_shared/dispatch` to retain numeric input literals. The HTTP layer
+bounds reads and maps errors. Business services own permissions, transactions
+and version checks. The release text limit lives in the shared domain.
+The compact run list reads only summary columns from `pipeline_run` and
+shares the full response's identity and state conversion in `web/dto`.
+The browser pipeline view uses the same `run_state`, `job_detail` and
+`log_page` conversions as Native v1. The DTO layer maps runner environment
+definitions into job details. The view adds timing, queue and deployment
+presentation data and enforces session access for its `/live` routes.
+
 `web/mcp` is an outer adapter mounted at `/-/mcp`, independently of browser
 middleware. It obtains database, repository root, Runtime coordinator and origin
-policy through `ctx.require`, and calls business services directly. Account SSH key tools reuse the SSH service used by REST.
+policy through `ctx.require`. Both adapters validate their own inputs and decode
+`api/v1` requests. They pass typed actions to `web/commands`, which prepares
+Markdown, acquires repository locks and revalidates credentials. Inline comments
+prepare the diff before locking and validate the prepared anchor under the lock.
+GitOps validates structured selections for HTML forms and both API adapters.
+The repository package returns the public repository response directly. Account SSH key tools reuse the SSH service used by REST.
 JSON DTO mapping lives in `web/dto`; business packages do not import MCP. The
 composition boundary reads `MOONHUB_MCP_ALLOWED_ORIGINS`. No Runner credentials
 are converted into MCP credentials. See [MCP](mcp.md).
