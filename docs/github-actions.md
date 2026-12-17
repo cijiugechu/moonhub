@@ -75,6 +75,9 @@ attempt-scoped, read-only credential authorizes the fetch while the execution
 and lease are live. The runner configures Git authentication for the checkout
 process and disables credential persistence. The default source is one commit
 even when a positive `fetch-depth` greater than one is specified.
+For `pull_request` runs, `ref: ${{ github.event.pull_request.head.sha }}`
+selects the source commit captured for the merge check. The default checkout
+and `github.sha` continue to use the synthetic merge commit.
 
 Git builds the pack on the server and streams it to the runner. The transfer
 shares Git HTTP's read concurrency limit and is limited to 64 MiB. The runner
@@ -117,7 +120,7 @@ credentials still fence execution as a lost runner.
 The default remains shallow. A v17 `fetch-depth: 0` checkout includes the saved
 commit's complete ancestors and ancestral tags within the source budgets. An
 explicit repository/ref grant permits a second private MoonHub checkout into a
-separate path. The primary checkout always retains the run SHA. Authorized
+separate path. Authorized
 `contents: write` jobs can push through the HTTPS Git endpoint; temporary job
 credentials are removed after invocations and checkout disables persistence.
 See [source access](source-access.md) for configuration, limits and examples.
@@ -130,11 +133,18 @@ temporary Git source. See [Git LFS checkout](source-access.md#git-lfs-checkout)
 for object provisioning and limits. Private submodule credential propagation
 and arbitrary ungranted refs are unsupported. A job with API permissions receives a live MoonHub-scoped
 `github.token` for supported MoonHub APIs.
+Jobs with `actions: read` can list a workflow run's latest job results with
+`gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs"`.
+The response includes the expanded matrix job names and each job's actual
+conclusion, including failures allowed by `continue-on-error`.
 
 In versions 5–9, checkout is under `/workspace/repository`; the job HOME and temporary
 state are sibling directories, so checkout cleaning cannot delete action runtime
 state. Existing versions keep their old directory layout. Actions with no checkout
 step retain the previous automatic source extraction behavior.
+
+On Linux, `actions/setup-dotnet` installs into `$RUNNER_TEMP/dotnet` by default.
+Jobs can set `DOTNET_INSTALL_DIR` to choose another writable directory.
 
 ## Expressions and step status
 
