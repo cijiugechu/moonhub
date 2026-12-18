@@ -184,11 +184,12 @@ async fn run_container(
             "pipeline provider: docker: \{diagnostic_text.replace_all(old=attempt_token, new="[REDACTED]").trim()}",
           )
         }
-        let report = @json.parse(output.trim()) catch {
-          (_ : @json.ParseError) => raise DockerFailure(code)
+        let report : @protocol.RunnerCompletion = @json.from_json(
+          @json.parse(output.trim()),
+        ) catch {
+          _ => raise DockerFailure(code)
         }
-        guard report is Object(fields) else { raise DockerFailure(code) }
-        let reported = fields.get("reported") is Some(True)
+        let reported = report.reported
         if !reported {
           // Keep provider logs generic: Docker diagnostics can contain user output.
           println("pipeline provider: runner returned an unconfirmed result")
@@ -217,14 +218,12 @@ async fn execute_assignment(
   // A Windows workspace is prepared before claiming. Cleanup owns it as soon
   // as the claim is consumed, even if the assignment directory cannot be made.
   defer @async.protect_from_cancel(() => {
+    // Release the container bind mount first. A volume cleanup failure
+    // must still remove the private assignment and stop further claims.
+    defer (@fs.rmdir(root, recursive=true) catch { _ => () })
     cleanup_workspace(options, container_name(attempt_id), workspace_volume)
     if options.linux_ci {
       remove_workspace(options, workspace_volume + "-docker")
-    }
-    // The directory may still be mounted after a cancelled Docker client.
-    // Remove the container first so Windows can release its bind mount.
-    @fs.rmdir(root, recursive=true) catch {
-      _ => ()
     }
   })
   @platform.private_directory(root, readable=@platform.windows()) catch {

@@ -169,10 +169,7 @@ fn expand_job(
       raise InvalidWorkflow("dynamic matrix requires a complete expression")
     }
     let expr = schedule_parse(expression)
-    expr.check_context(
-      { "github": {}, "inputs": {}, "vars": {}, "needs": {} },
-      output=true,
-    )
+    expr.check_context(validation_context(JobInputs), output=true)
     expr.check_needs(yaml_as_string_list(fields.get("needs"), "job.needs"))
     let template : DynamicMatrix = {
       expression,
@@ -205,12 +202,13 @@ fn expand_job(
     ignore(fields.remove("strategy"))
     let context = base_context.copy()
     context["matrix"] = ToJson::to_json(matrix)
-    context["strategy"] = {
-      "job-index": index,
-      "job-total": rows.length(),
-      "fail-fast": fail_fast,
-      "max-parallel": max_parallel,
+    let strategy : @protocol.MatrixStrategy = {
+      job_index: Some(index),
+      job_total: Some(rows.length()),
+      fail_fast: Some(fail_fast),
+      max_parallel: Some(max_parallel),
     }
+    context["strategy"] = ToJson::to_json(strategy)
     if fields.get("name") is Some(String(text)) {
       fields["name"] = @yaml.String(scheduling_template(text, context))
     }
@@ -261,12 +259,7 @@ fn expand_job(
         ")"
       },
       matrix,
-      strategy: {
-        "job-index": ToJson::to_json(index),
-        "job-total": ToJson::to_json(rows.length()),
-        "fail-fast": Json::boolean(fail_fast),
-        "max-parallel": ToJson::to_json(max_parallel),
-      },
+      strategy,
       matrix_group: id,
       fail_fast,
       max_parallel,

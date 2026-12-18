@@ -1,4 +1,31 @@
 ///|
+#derive(ToJson(fields(reference(rename="ref"))))
+priv struct OidcClaims {
+  iss : String
+  sub : String
+  aud : String
+  iat : Double
+  nbf : Double
+  exp : Double
+  jti : String
+  repository : String
+  repository_id : String
+  reference : String
+  sha : String
+  run_id : String
+  run_attempt : String
+  job_id : String
+  event_name : String
+  workflow_ref : String
+}
+
+///|
+#derive(ToJson)
+priv struct OidcToken {
+  value : String
+}
+
+///|
 fn Service::oidc_issuer(self : Service) -> OidcIssuer raise {
   guard self.oidc is Some(issuer) else {
     raise @domain.BadRequest(message="workflow OIDC is not configured")
@@ -25,7 +52,7 @@ pub async fn Service::oidc_runtime(
   self : Service,
   id : Int64,
   token : String,
-  request : @protocol.OidcRuntimeRequest,
+  request : @protocol.ExecutionRequest,
 ) -> @protocol.OidcRuntime {
   guard request.version == @protocol.version else {
     raise @domain.BadRequest(message="unsupported runner protocol version")
@@ -83,7 +110,7 @@ async fn Service::oidc_claims(
   token : String,
   audience : String,
   consume : Bool,
-) -> Json {
+) -> OidcClaims {
   guard token.length() == 64 &&
     token.iter().all(ch => ch.is_ascii_digit() || (ch >= 'a' && ch <= 'f')) else {
     raise @domain.Unauthorized(message="invalid runner credentials")
@@ -130,7 +157,7 @@ async fn Service::oidc_claims(
         "SELECT r.*, m.number AS mr_number FROM pipeline_run r LEFT JOIN merge_check c ON c.id=r.merge_check_id LEFT JOIN merge_request m ON m.id=c.merge_request_id WHERE r.id=?",
         params=[row.run_id],
       )
-      let context : @workflow.RunContext = @workflow.RunContext::parse(
+      let context : @workflow.RunContext = @workflow.parse_run_context(
         (run.get_name("context_json") : String?).unwrap_or("{}"),
       )
       let repository_id : Int64 = row.repository_id
@@ -155,25 +182,25 @@ async fn Service::oidc_claims(
       guard expires > now / 1000L else {
         raise @domain.Unauthorized(message="job is expiring")
       }
-      {
-        "iss": issuer.issuer,
-        "sub": subject,
-        "aud": audience,
-        "iat": (now / 1000L).to_double(),
-        "nbf": (now / 1000L).to_double(),
-        "exp": expires.to_double(),
-        "jti": @identity.random_hex(16),
-        "repository": repo,
-        "repository_id": repository_id.to_string(),
-        "ref": event_ref,
-        "sha": row.commit_sha,
-        "run_id": (run.get_name("public_run_id") : Int64?)
+      OidcClaims::{
+        iss: issuer.issuer,
+        sub: subject,
+        aud: audience,
+        iat: (now / 1000L).to_double(),
+        nbf: (now / 1000L).to_double(),
+        exp: expires.to_double(),
+        jti: @identity.random_hex(16),
+        repository: repo,
+        repository_id: repository_id.to_string(),
+        reference: event_ref,
+        sha: row.commit_sha,
+        run_id: (run.get_name("public_run_id") : Int64?)
         .unwrap_or(row.run_id)
         .to_string(),
-        "run_attempt": (run.get_name("run_attempt") : Int64).to_string(),
-        "job_id": row.job_key,
-        "event_name": context.event_name,
-        "workflow_ref": repo +
+        run_attempt: (run.get_name("run_attempt") : Int64).to_string(),
+        job_id: row.job_key,
+        event_name: context.event_name,
+        workflow_ref: repo +
         "/" +
         (run.get_name("workflow_path") : String) +
         "@" +
@@ -207,7 +234,7 @@ pub async fn Service::oidc_token(
       ),
     )
   })
-  { "value": jwt }
+  ToJson::to_json(OidcToken::{ value: jwt, })
 }
 
 ///|

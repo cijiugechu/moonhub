@@ -163,7 +163,7 @@ pub(all) struct VersionRequest {
 
 ///|
 #derive(ToJson, FromJson)
-pub(all) struct StartRequest {
+pub(all) struct ExecutionRequest {
   version : Int32
   execution_id : String
 }
@@ -254,13 +254,13 @@ pub(all) struct JobPlan {
   dispatch_inputs : Map[String, Json]
   event : Map[String, Json]
   outputs : Map[String, String]
-  needs : Map[String, Json]
-  context : Map[String, String]
+  needs : Map[String, JobNeed]
+  context : ExecutionContext
   contents_read : Bool
   id_token_write : Bool
   api_permissions : Int32
   matrix : Map[String, Json]
-  strategy : Map[String, Json]
+  strategy : MatrixStrategy
   id : String
   name : String
   runs_on : Array[String]
@@ -447,15 +447,6 @@ pub impl @json.FromJson for StepPlan with fn from_json(json, path) {
 }
 
 ///|
-#derive(Debug, ToJson, FromJson)
-pub(all) struct LogChunk {
-  id : String
-  step_id : String
-  stream : String
-  text : String
-}
-
-///|
 #derive(ToJson, FromJson)
 pub(all) struct ArtifactRuntimeRequest {
   version : Int32
@@ -497,11 +488,10 @@ pub impl @json.FromJson for CompleteRequest with fn from_json(json, path) {
 }
 
 ///|
-#derive(ToJson, FromJson)
-pub(all) struct OidcRuntimeRequest {
-  version : Int32
-  execution_id : String
-}
+pub type StartRequest = ExecutionRequest
+
+///|
+pub type OidcRuntimeRequest = ExecutionRequest
 
 ///|
 #derive(ToJson, FromJson)
@@ -517,3 +507,62 @@ pub extend ApiRuntime with @json.ToJson::{to_json}
 ///|
 #deprecated
 pub extend ApiRuntime with @json.FromJson::{from_json}
+
+///|
+pub(all) struct ClaimResponse {
+  version : Int32
+  assignment : Assignment?
+}
+
+///|
+/// Early coordinators could omit assignment when the queue was empty.
+pub impl @json.FromJson for ClaimResponse with fn from_json(json, path) {
+  guard json is Object(fields) else {
+    raise @json.JsonDecodeError((path, "expected claim response"))
+  }
+  {
+    version: @json.from_json(
+      fields.get("version").unwrap_or(Json::null()),
+      path=path.add_key("version"),
+    ),
+    assignment: match fields.get("assignment") {
+      None | Some(Null) => None
+      Some(value) =>
+        Some(@json.from_json(value, path=path.add_key("assignment")))
+    },
+  }
+}
+
+///|
+/// Idle workers expect an explicit null assignment.
+pub impl ToJson for ClaimResponse with fn to_json(self) {
+  {
+    "version": self.version,
+    "assignment": self.assignment.map(ToJson::to_json).unwrap_or(Json::null()),
+  }
+}
+
+///|
+#derive(ToJson, FromJson)
+pub(all) struct WorkerIsolationRequest {
+  version : Int32
+  controller_id : String
+  revision : String
+}
+
+///|
+pub type VersionResponse = VersionRequest
+
+///|
+#derive(ToJson, FromJson)
+pub(all) struct RunnerError {
+  code : String
+  message : String
+}
+
+///|
+#derive(ToJson, FromJson)
+pub(all) struct ErrorResponse {
+  version : Int32
+  error : RunnerError
+}

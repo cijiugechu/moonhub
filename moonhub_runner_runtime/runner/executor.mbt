@@ -80,7 +80,7 @@ async fn validate_options(
     options.heartbeat_ms <= 10000 else {
     raise InvalidConfiguration("invalid job timeout or heartbeat interval")
   }
-  if assignment.job.context.contains("container_plan") {
+  if assignment.job.context.container_plan is Some(plan) {
     guard assignment.version >= @protocol.container_assignment_version &&
       options.linux_ci &&
       @platform.os() == "linux" else {
@@ -88,11 +88,10 @@ async fn validate_options(
         "workflow containers require assignment v16 and explicit isolated Linux CI mode",
       )
     }
-    let encoded = assignment.job.context["container_plan"]
+    let encoded = ToJson::to_json(plan).stringify()
     guard @utf8.encode(encoded).length() <= 65536 else {
       raise InvalidConfiguration("container plan exceeds 64 KiB")
     }
-    let _ : @actions.ContainerPlan = @json.from_json(@json.parse(encoded))
   } else {
     guard assignment.version != @protocol.container_assignment_version else {
       raise InvalidConfiguration("container assignment omitted its plan")
@@ -560,7 +559,7 @@ async fn Runtime::execute_script(
   env["GITHUB_WORKSPACE"] = self.options.workspace
   env["GITHUB_SHA"] = self.assignment.commit_sha
   env["GITHUB_REPOSITORY"] = self.assignment.repository
-  if self.assignment.job.context.get("run_number") is Some(value) {
+  if self.assignment.job.context.run_number is Some(value) {
     env["GITHUB_RUN_NUMBER"] = value
   }
   let script = if @platform.windows() &&
@@ -697,6 +696,7 @@ async fn Runtime::execute_steps(
       self.step_state(index, "skipped", 0)
       continue
     }
+    let mut skipped = false
     let code = try {
       let remaining = self.deadline - monotonic_ms()
       guard remaining > 0L else { raise Stopped("timed_out") }
@@ -777,7 +777,7 @@ async fn Runtime::execute_steps(
         let script_timeout = timeout - (monotonic_ms() - fetching_started)
         guard script_timeout > 0L else { raise Stopped("timed_out") }
         if @protocol.action_runtime_version(self.assignment.version) {
-          self.execute_action_step(
+          let (code, was_skipped) = self.execute_action_step(
             step,
             index,
             scratch,
@@ -785,6 +785,8 @@ async fn Runtime::execute_steps(
             secrets,
             failed,
           )
+          skipped = was_skipped
+          code
         } else {
           @fs.write_file(
             script,
@@ -820,24 +822,8 @@ async fn Runtime::execute_steps(
         1
       }
     }
-    let state = if code == 0 &&
-      @protocol.action_runtime_version(self.assignment.version) &&
-      @fs.exists(scratch + "/result-\{index}.json") {
-      let bytes = @fs.read_file(scratch + "/result-\{index}.json")
-      guard bytes.binary().length() <=
-        (if self.assignment.version >= @protocol.report_assignment_version {
-          4259840
-        } else {
-          4096
-        }) else {
-        raise InvalidResponse
-      }
-      let result = @json.parse(bytes.text())
-      if result is { "conclusion": "skipped", .. } {
-        "skipped"
-      } else {
-        "success"
-      }
+    let state = if code == 0 && skipped {
+      "skipped"
     } else if code == 0 {
       "success"
     } else {
@@ -973,14 +959,14 @@ async fn execute_assignment(
   post : async (String, Json, Int64) -> (@protocol.LeaseState, Int64),
   source? : async () -> Bytes,
   implicit_source? : async (String) -> Unit,
-  source_runtime? : async (@protocol.OidcRuntimeRequest) -> @protocol.ApiRuntime,
+  source_runtime? : async (@protocol.ExecutionRequest) -> @protocol.ApiRuntime,
   action_node~ : String = default_action_node(),
   action_node20~ : String = default_action_node20(),
   action_runtime~ : String = default_action_runtime(),
   moonbit_installer~ : async () -> Bytes = fetch_moonbit_installer,
-  dependencies? : async (@protocol.OidcRuntimeRequest) -> @protocol.ApiRuntime,
-  api? : async (@protocol.OidcRuntimeRequest) -> @protocol.ApiRuntime,
-  oidc? : async (@protocol.OidcRuntimeRequest) -> @protocol.OidcRuntime,
+  dependencies? : async (@protocol.ExecutionRequest) -> @protocol.ApiRuntime,
+  api? : async (@protocol.ExecutionRequest) -> @protocol.ApiRuntime,
+  oidc? : async (@protocol.ExecutionRequest) -> @protocol.OidcRuntime,
   artifacts? : async (@protocol.ArtifactRuntimeRequest) -> @protocol.ArtifactRuntime,
   secrets~ : async (@protocol.SecretRequest) -> @protocol.SecretResponse = _ => {
     raise InvalidConfiguration("secret service unavailable")
@@ -1034,7 +1020,7 @@ async fn execute_assignment(
   }
   let completed = @async.handle_cancellation(() => {
     try {
-      let request : @protocol.StartRequest = {
+      let request : @protocol.ExecutionRequest = {
         version: @protocol.version,
         execution_id: runtime.execution_id,
       }
@@ -1136,7 +1122,11 @@ async fn execute_assignment(
       }
     }
     if outcome == "lost" {
-      return { conclusion: outcome, reported: false, steps: runtime.steps, }
+      return @protocol.RunnerCompletion::{
+        conclusion: outcome,
+        reported: false,
+        steps: runtime.steps,
+      }
     }
     // Metadata/completion are safe to replay; scripts never are. Allow a short
     // final reporting window without keeping any execution processes alive.
@@ -1209,8 +1199,17 @@ async fn execute_assignment(
     }
     match state {
       Some(state) if state.state == "completed" =>
-        { conclusion: state.conclusion, reported: true, steps: runtime.steps, }
-      _ => { conclusion: outcome, reported: false, steps: runtime.steps, }
+        @protocol.RunnerCompletion::{
+          conclusion: state.conclusion,
+          reported: true,
+          steps: runtime.steps,
+        }
+      _ =>
+        @protocol.RunnerCompletion::{
+          conclusion: outcome,
+          reported: false,
+          steps: runtime.steps,
+        }
     }
   })
   if completed is None {

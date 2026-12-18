@@ -2,7 +2,7 @@
 package "hackwaly/moonhub_runner_protocol/pipeline/protocol"
 
 import {
-  "hackwaly/moonhub_runner_protocol/pipeline/environment",
+  "hackwaly/moonhub_runner_protocol/pipeline/actions",
   "moonbitlang/core/debug",
   "moonbitlang/core/json",
 }
@@ -112,7 +112,7 @@ pub fn ArtifactRuntimeRequest::to_json(Self) -> @json.Json
 
 #derive(@debug.Debug, @json.FromJson, @json.ToJson)
 pub(all) struct Assignment {
-  environment : @environment.Definition?
+  environment : @hackwaly/moonhub_shared/environment.Definition?
   version : Int32
   attempt_id : String
   run_id : String
@@ -140,6 +140,13 @@ pub(all) struct ClaimRequest {
 pub fn ClaimRequest::from_json(@json.Json, @json.DecodeContext) -> Self raise @json.JsonDecodeError
 pub fn ClaimRequest::to_json(Self) -> @json.Json
 
+pub(all) struct ClaimResponse {
+  version : Int32
+  assignment : Assignment?
+}
+pub impl @json.FromJson for ClaimResponse
+pub impl @json.ToJson for ClaimResponse
+
 #derive(@json.ToJson)
 pub(all) struct CompleteRequest {
   version : Int32
@@ -166,19 +173,61 @@ pub fn ConfigField::from_json(@json.Json, @json.DecodeContext) -> Self raise @js
 pub fn ConfigField::to_json(Self) -> @json.Json
 pub fn ConfigField::to_repr(Self) -> @debug.Repr
 
+#derive(@json.FromJson, @json.ToJson)
+pub(all) struct ErrorResponse {
+  version : Int32
+  error : RunnerError
+}
+
+#derive(Default, @debug.Debug)
+pub(all) struct ExecutionContext {
+  reference : String?
+  workflow : String?
+  run_number : String?
+  actor : String?
+  dispatch_context : String?
+  variables_context : String?
+  run_id : String?
+  run_attempt : String?
+  dependency_access : String?
+  container_plan : @actions.ContainerPlan?
+  event_name : String?
+  head_ref : String?
+  base_ref : String?
+  extensions : Map[String, String]
+}
+pub impl @json.FromJson for ExecutionContext
+pub impl @json.ToJson for ExecutionContext
+
+#alias(OidcRuntimeRequest)
+#alias(StartRequest)
+#derive(@json.FromJson, @json.ToJson)
+pub(all) struct ExecutionRequest {
+  version : Int32
+  execution_id : String
+}
+pub fn ExecutionRequest::from_json(@json.Json, @json.DecodeContext) -> Self raise @json.JsonDecodeError
+pub fn ExecutionRequest::to_json(Self) -> @json.Json
+
+#derive(@debug.Debug, @json.FromJson, @json.ToJson)
+pub(all) struct JobNeed {
+  result : String
+  outputs : Map[String, String]
+}
+
 #derive(@debug.Debug, @json.ToJson)
 pub(all) struct JobPlan {
   variables : Map[String, String]
   dispatch_inputs : Map[String, @json.Json]
   event : Map[String, @json.Json]
   outputs : Map[String, String]
-  needs : Map[String, @json.Json]
-  context : Map[String, String]
+  needs : Map[String, JobNeed]
+  context : ExecutionContext
   contents_read : Bool
   id_token_write : Bool
   api_permissions : Int32
   matrix : Map[String, @json.Json]
-  strategy : Map[String, @json.Json]
+  strategy : MatrixStrategy
   id : String
   name : String
   runs_on : Array[String]
@@ -214,17 +263,6 @@ pub fn LeaseState::from_json(@json.Json, @json.DecodeContext) -> Self raise @jso
 pub fn LeaseState::to_json(Self) -> @json.Json
 pub fn LeaseState::to_repr(Self) -> @debug.Repr
 
-#derive(@debug.Debug, @json.FromJson, @json.ToJson)
-pub(all) struct LogChunk {
-  id : String
-  step_id : String
-  stream : String
-  text : String
-}
-pub fn LogChunk::from_json(@json.Json, @json.DecodeContext) -> Self raise @json.JsonDecodeError
-pub fn LogChunk::to_json(Self) -> @json.Json
-pub fn LogChunk::to_repr(Self) -> @debug.Repr
-
 #derive(@json.FromJson, @json.ToJson)
 pub(all) struct LogRequest {
   version : Int32
@@ -236,6 +274,15 @@ pub(all) struct LogRequest {
 pub fn LogRequest::from_json(@json.Json, @json.DecodeContext) -> Self raise @json.JsonDecodeError
 pub fn LogRequest::to_json(Self) -> @json.Json
 
+#derive(Default, @debug.Debug, @json.FromJson, @json.ToJson)
+pub(all) struct MatrixStrategy {
+  job_index : Int32?
+  job_total : Int32?
+  fail_fast : Bool?
+  max_parallel : Int32?
+}
+pub fn MatrixStrategy::is_empty(Self) -> Bool
+
 #derive(@json.FromJson, @json.ToJson)
 pub(all) struct OidcRuntime {
   token : String
@@ -244,17 +291,9 @@ pub(all) struct OidcRuntime {
 pub fn OidcRuntime::from_json(@json.Json, @json.DecodeContext) -> Self raise @json.JsonDecodeError
 pub fn OidcRuntime::to_json(Self) -> @json.Json
 
-#derive(@json.FromJson, @json.ToJson)
-pub(all) struct OidcRuntimeRequest {
-  version : Int32
-  execution_id : String
-}
-pub fn OidcRuntimeRequest::from_json(@json.Json, @json.DecodeContext) -> Self raise @json.JsonDecodeError
-pub fn OidcRuntimeRequest::to_json(Self) -> @json.Json
-
 #derive(@debug.Debug, @json.FromJson, @json.ToJson)
 pub(all) struct ProviderSnapshot {
-  environments : Array[@environment.Profile]?
+  environments : Array[@hackwaly/moonhub_runner_protocol/pipeline/environment.Profile]?
   version : Int32
   id : String
   mode : String
@@ -302,6 +341,22 @@ pub(all) struct ReportRequest {
   report : JobReport
 }
 
+#derive(@debug.Debug, @json.ToJson)
+pub(all) struct RunnerCompletion {
+  conclusion : String
+  reported : Bool
+  steps : Array[StepState]
+}
+pub fn RunnerCompletion::to_json(Self) -> @json.Json
+pub fn RunnerCompletion::to_repr(Self) -> @debug.Repr
+pub impl @json.FromJson for RunnerCompletion
+
+#derive(@json.FromJson, @json.ToJson)
+pub(all) struct RunnerError {
+  code : String
+  message : String
+}
+
 #derive(@json.FromJson, @json.ToJson)
 pub(all) struct SecretRequest {
   version : Int32
@@ -318,14 +373,6 @@ pub(all) struct SecretResponse {
 }
 pub fn SecretResponse::from_json(@json.Json, @json.DecodeContext) -> Self raise @json.JsonDecodeError
 pub fn SecretResponse::to_json(Self) -> @json.Json
-
-#derive(@json.FromJson, @json.ToJson)
-pub(all) struct StartRequest {
-  version : Int32
-  execution_id : String
-}
-pub fn StartRequest::from_json(@json.Json, @json.DecodeContext) -> Self raise @json.JsonDecodeError
-pub fn StartRequest::to_json(Self) -> @json.Json
 
 #derive(@debug.Debug, @json.ToJson)
 pub(all) struct StepPlan {
@@ -377,12 +424,20 @@ pub fn StepState::from_json(@json.Json, @json.DecodeContext) -> Self raise @json
 pub fn StepState::to_json(Self) -> @json.Json
 pub fn StepState::to_repr(Self) -> @debug.Repr
 
+#alias(VersionResponse)
 #derive(@json.FromJson, @json.ToJson)
 pub(all) struct VersionRequest {
   version : Int32
 }
 pub fn VersionRequest::from_json(@json.Json, @json.DecodeContext) -> Self raise @json.JsonDecodeError
 pub fn VersionRequest::to_json(Self) -> @json.Json
+
+#derive(@json.FromJson, @json.ToJson)
+pub(all) struct WorkerIsolationRequest {
+  version : Int32
+  controller_id : String
+  revision : String
+}
 
 #derive(@json.FromJson, @json.ToJson)
 pub(all) struct WorkerRegistration {
@@ -396,8 +451,8 @@ pub fn WorkerRegistration::to_json(Self) -> @json.Json
 #derive(@debug.Debug, @json.FromJson, @json.ToJson)
 pub(all) struct WorkerSnapshot {
   historical_environment_after : String?
-  historical_environment : @environment.Profile?
-  environments : Array[@environment.Profile]?
+  historical_environment : @hackwaly/moonhub_runner_protocol/pipeline/environment.Profile?
+  environments : Array[@hackwaly/moonhub_runner_protocol/pipeline/environment.Profile]?
   version : Int32
   provider_id : String
   worker_id : String

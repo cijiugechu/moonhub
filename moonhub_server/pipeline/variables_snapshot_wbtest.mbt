@@ -123,12 +123,10 @@ async test "legacy definition five reruns do not capture newly configured reposi
     let sha = @test_support.workflow_commit(dir, source)
     let pin = "refs/moonhub/pipelines/legacy-v5-variables"
     ignore(@gitops.merge_git(dir, ["update-ref", pin, sha]))
-    let legacy_context : @workflow.RunContext = @json.from_json(
-      @json.parse(
-        "{\"repository\":\"alice/demo\",\"sha\":\"" +
-        sha +
-        "\",\"event_name\":\"workflow_dispatch\",\"head_ref\":\"\",\"base_ref\":\"\",\"inputs\":{}}",
-      ),
+    let legacy_context = @workflow.parse_run_context(
+      "{\"repository\":\"alice/demo\",\"sha\":\"" +
+      sha +
+      "\",\"event_name\":\"workflow_dispatch\",\"head_ref\":\"\",\"base_ref\":\"\",\"inputs\":{}}",
     )
     assert_true(legacy_context.variables.is_empty())
     let run = pool.with_client(client => {
@@ -162,7 +160,7 @@ async test "legacy definition five reruns do not capture newly configured reposi
     assert_true(again.context.unwrap().variables.is_empty())
     let (a, _) = claim_dag_attempt(c, provider_secret)
     assert_eq(a.version, @protocol.run_attempt_assignment_version)
-    assert_eq(a.job.context.get("variables_context"), Some("false"))
+    assert_eq(a.job.context.variables_context, Some("false"))
     assert_true(a.job.variables.is_empty())
   })
 }

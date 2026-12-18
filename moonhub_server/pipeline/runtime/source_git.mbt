@@ -3,7 +3,7 @@ pub async fn Coordinator::source_runtime(
   self : Coordinator,
   id : Int64,
   token : String,
-  request : @protocol.OidcRuntimeRequest,
+  request : @protocol.ExecutionRequest,
 ) -> @protocol.ApiRuntime {
   check_version(request.version)
   self.authenticate_attempt(id, token)
@@ -86,7 +86,7 @@ async fn Coordinator::source_git_snapshot(
         params=[attempt.run_id],
       )
       let saved : @workflow.RunContext? = (
-        run.get_name("context_json") : String?).map(@workflow.RunContext::parse)
+        run.get_name("context_json") : String?).map(@workflow.parse_run_context)
       let tag = run_event_ref(saved, "")
       let pr_head = if saved is Some({ event_name: "pull_request", .. }) {
         source_pull_request_head(tx, attempt.run_id)

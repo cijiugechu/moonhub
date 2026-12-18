@@ -771,19 +771,17 @@ let routes_module : @moonback.Module = Module(ctx => {
       let page = @common.page(req)
       match req.query().get("view").unwrap_or("full") {
         "compact" =>
-          ToJson::to_json(
+          (
             @dto.page(
               @runtime.list_run_summaries(pool, actor, repo, page),
               @dto.run_summary,
-            ),
-          )
+            ) : &ToJson)
         "full" =>
-          ToJson::to_json(
+          (
             @dto.page(
               @runtime.list_runs(pool, actor, repo, page~),
               @dto.run_response,
-            ),
-          )
+            ) : &ToJson)
         _ => raise @domain.BadRequest(message="invalid run view")
       }
     }),
@@ -870,14 +868,13 @@ let routes_module : @moonback.Module = Module(ctx => {
     "/repos/:owner/:repo/runs/:number/logs/:attempt",
     api_handler(req => {
       let actor = api_actor(pool, req, "read")
-      let logs = coordinator.read_log_page(
+      coordinator.read_log_page(
         actor,
         @web_context.repo_param(req),
         @common.number(@web_context.required_param(req, "number", "run")),
         @common.number(@web_context.required_param(req, "attempt", "attempt")),
         after=@common.number(req.query().get("after").unwrap_or("0"), zero=true),
       )
-      @dto.log_page(logs)
     }),
   )
   ctx.get(

@@ -2,11 +2,11 @@
 package "hackwaly/moonhub_server/web/dto"
 
 import {
-  "hackwaly/moonhub_runner_protocol/pipeline/environment",
   "hackwaly/moonhub_server/collaboration",
   "hackwaly/moonhub_server/pipeline/runtime",
   "hackwaly/moonhub_server/ssh",
   "hackwaly/moonhub_shared/api/v1",
+  "hackwaly/moonhub_shared/environment",
 }
 
 // Values
@@ -28,15 +28,13 @@ pub fn discussion_response(@collaboration.MergeDiscussion, preview? : Bool) -> @
 
 pub fn inbox_page(Array[@collaboration.InboxItem], Int64) -> @v1.InboxPage raise
 
-pub fn issue_detail(@collaboration.Issue, Array[@collaboration.IssueActivity]) -> @v1.IssueDetail raise
+pub fn issue_detail(@collaboration.Issue, Array[@v1.IssueActivity]) -> @v1.IssueDetail raise
 
 pub fn issue_response(@collaboration.Issue) -> @v1.IssueResponse raise
 
 pub fn job_detail(@runtime.JobRun, @environment.Definition?) -> @v1.JobDetail raise
 
 pub fn job_response(@runtime.JobRun) -> @v1.JobResponse raise
-
-pub fn log_page(@runtime.LogPage) -> @v1.LogPage raise
 
 pub fn merge_checks_response(Int64, Array[@collaboration.MergeCheck], @collaboration.MergeReadiness) -> @v1.MergeChecksResponse raise
 

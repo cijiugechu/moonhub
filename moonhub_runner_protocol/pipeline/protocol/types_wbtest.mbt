@@ -103,12 +103,12 @@ test "assignment validates string identifiers and bounded timestamps" {
       event: Map([]),
       outputs: Map([]),
       needs: Map([]),
-      context: Map([]),
+      context: Default::default(),
       contents_read: true,
       id_token_write: false,
       api_permissions: 0,
       matrix: Map([]),
-      strategy: Map([]),
+      strategy: Default::default(),
       id: "build",
       name: "Build",
       runs_on: ["self-hosted"],
@@ -183,12 +183,12 @@ test "wire job plan has no language-specific optional field representation" {
     event: Map([]),
     outputs: Map([]),
     needs: Map([]),
-    context: Map([]),
+    context: Default::default(),
     contents_read: true,
     id_token_write: false,
     api_permissions: 0,
     matrix: Map([]),
-    strategy: Map([]),
+    strategy: Default::default(),
     id: "build",
     name: "Build",
     runs_on: ["self-hosted", "linux"],
@@ -223,6 +223,13 @@ test "wire job plan has no language-specific optional field representation" {
     },
   )
   let restored : JobPlan = @json.from_json(json)
+  assert_true(restored.context.reference is None)
+  let extended = {
+    ..restored,
+    context: @json.from_json({ "ref": "refs/heads/main", "extension": "x" }),
+  }
+  assert_eq(extended.context.reference, Some("refs/heads/main"))
+  assert_eq(extended.context.extensions.get("extension"), Some("x"))
   assert_eq(ToJson::to_json(restored), json)
 }
 
@@ -354,4 +361,129 @@ test "repository variables wire field defaults for old plans and retains exact s
     ToJson::to_json(current.variables),
   )
   assert_true(action_runtime_version(variable_assignment_version))
+}
+
+///|
+test "idle claims keep explicit null and tolerate old and extended envelopes" {
+  let idle : ClaimResponse = { version: 1, assignment: None, }
+  assert_eq(
+    ToJson::to_json(idle).stringify(),
+    "{\"version\":1,\"assignment\":null}",
+  )
+  for
+    value in [
+      ({ "version": 1 } : Json),
+      ({ "version": 1, "assignment": null, "extension": "v2" } : Json),
+    ] {
+    let decoded : ClaimResponse = @json.from_json(value)
+    assert_true(decoded.assignment is None)
+  }
+  try {
+    let _ : ClaimResponse = @json.from_json({
+      "version": 1,
+      "assignment": false,
+    })
+  } catch {
+    @json.JsonDecodeError(_) => ()
+  } noraise {
+    _ => fail("invalid assignment accepted")
+  }
+}
+
+///|
+test "worker protocols preserve string revisions and typed rejection details" {
+  let isolation : WorkerIsolationRequest = {
+    version: 1,
+    controller_id: "controller",
+    revision: "9007199254740993",
+  }
+  let encoded = ToJson::to_json(isolation)
+  assert_true(
+    encoded
+    is {
+      "version": 1,
+      "controller_id": "controller",
+      "revision": "9007199254740993",
+      ..
+    },
+  )
+  let response : ErrorResponse = @json.from_json({
+    "version": 1,
+    "error": { "code": "expired", "message": "gone" },
+    "extra": true,
+  })
+  assert_eq(response.error.code, "expired")
+  assert_eq(
+    ToJson::to_json(response).stringify(),
+    "{\"version\":1,\"error\":{\"code\":\"expired\",\"message\":\"gone\"}}",
+  )
+}
+
+///|
+test "execution context retains extensions and validates the embedded container plan" {
+  let wire : Json = {
+    "ref": "refs/heads/main",
+    "container_plan": "{\"job\":null,\"services\":{}}",
+    "future": "extra",
+  }
+  let context : ExecutionContext = @json.from_json(wire)
+  assert_eq(context.reference, Some("refs/heads/main"))
+  assert_eq(context.extensions.get("future"), Some("extra"))
+  assert_true(context.container_plan is Some({ job: None, .. }))
+  let encoded = ToJson::to_json(context)
+  assert_true(
+    encoded
+    is {
+      "container_plan": String(_),
+      "future": "extra",
+      "ref": "refs/heads/main",
+      ..
+    },
+  )
+  for
+    bad in (
+      [
+        { "container_plan": "{" },
+        { "container_plan": Json::string(" ".repeat(65535) + "{}") },
+        { "actor": null },
+        { "future": 1 },
+      ] : Array[Json]) {
+    assert_true(
+      (Some((@json.from_json(bad) : ExecutionContext)) catch { _ => None })
+      is None,
+    )
+  }
+}
+
+///|
+test "assignment dataflow and partial strategy wire fields" {
+  for
+    wire in (
+      [
+        {},
+        { "job-index": 0 },
+        { "job-total": 2, "fail-fast": false, "max-parallel": 1 },
+      ] : Array[Json]) {
+    let strategy : MatrixStrategy = @json.from_json(wire)
+    assert_eq(ToJson::to_json(strategy), wire)
+  }
+  let wire : Json = { "result": "success", "outputs": { "answer": "42" } }
+  let need : JobNeed = @json.from_json(wire)
+  assert_eq(ToJson::to_json(need), wire)
+  assert_true(
+    (Some(
+      (
+        @json.from_json({ "result": "success", "outputs": { "answer": 42 } }) :
+        JobNeed),
+    ) catch {
+      _ => None
+    })
+    is None,
+  )
+  assert_true(
+    (Some((@json.from_json({ "job-index": "0" }) : MatrixStrategy)) catch {
+      _ => None
+    })
+    is None,
+  )
 }

@@ -79,19 +79,7 @@ pub fn run_response(run : @runtime.Run) -> @v1.RunResponse raise {
   {
     identity: compact.identity,
     state: compact.state,
-    context: Nullable(
-      run.context.map(c => @v1.RunContext::{
-        repository: c.repository,
-        sha: c.sha,
-        event_name: c.event_name,
-        head_ref: c.head_ref,
-        base_ref: c.base_ref,
-        inputs: c.inputs,
-        variables: c.variables,
-        event: c.event,
-        release_tag: c.release_tag,
-      }),
-    ),
+    context: Nullable(run.context),
   }
 }
 
@@ -116,21 +104,6 @@ pub fn deployment(d : @runtime.JobDeployment) -> @v1.JobDeployment raise {
 }
 
 ///|
-pub fn log_page(logs : @runtime.LogPage) -> @v1.LogPage raise {
-  {
-    chunks: logs.chunks.map(c => @v1.LogChunk::{
-      id: c.id,
-      step: c.step_id,
-      stream: c.stream,
-      text: c.text,
-    }),
-    next_cursor: @v1.Cursor::new(@string.parse_int64(logs.next_cursor)),
-    has_more: logs.has_more,
-    complete: logs.complete,
-  }
-}
-
-///|
 pub fn job_detail(
   job : @runtime.JobRun,
   environment : @environment.Definition?,
@@ -143,15 +116,7 @@ pub fn job_detail(
     actual_conclusion: j.actual_conclusion,
     attempt_id: j.attempt_id,
     reused_from: j.reused_from,
-    environment: Nullable(
-      environment.map(e => @v1.JobEnvironment::{
-        name: e.name,
-        selector: e.selector,
-        architecture: e.architecture,
-        image: e.image,
-        labels: e.labels,
-      }),
-    ),
+    environment: Nullable(environment),
     scheduling_error: Nullable(nonempty(job.scheduling_error)),
   }
 }

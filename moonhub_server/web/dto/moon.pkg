@@ -1,6 +1,5 @@
 import {
   "hackwaly/moonhub_runner_protocol/pipeline/environment",
-  "moonbitlang/core/string",
   "hackwaly/moonhub_server/collaboration",
   "hackwaly/moonhub_shared/api/v1",
   "hackwaly/moonhub_shared/domain",
@@ -9,3 +8,7 @@ import {
 }
 
 supported_targets = "native"
+
+import {
+  "moonbitlang/core/json",
+} for "wbtest"

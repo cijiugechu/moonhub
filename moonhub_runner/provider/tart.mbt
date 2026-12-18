@@ -1,4 +1,47 @@
 ///|
+#derive(FromJson)
+priv struct MacGuestHealth {
+  version : Int32
+  os : String
+  arch : String
+  clean : Bool
+  administrator : Bool?
+  runtime : Int32
+  product_version : String?
+}
+
+///|
+fn MacGuestHealth::validate(result : Json, managed~ : Bool) -> Unit raise {
+  let health : MacGuestHealth = @json.from_json(result) catch {
+    _ => raise InvalidConfiguration("Invalid Mac guest health response")
+  }
+  guard health.version == 1 &&
+    health.os == "macos" &&
+    health.arch == "arm64" &&
+    health.clean &&
+    health.administrator.unwrap_or(false) == managed &&
+    health.runtime == 1 else {
+    raise InvalidConfiguration("Mac guest is not a clean execution environment")
+  }
+  if managed {
+    guard health.product_version is Some(version) && version.has_prefix("15.") else {
+      raise InvalidConfiguration("The macOS ASG guest must run macOS 15.")
+    }
+  }
+}
+
+///|
+#derive(ToJson)
+priv struct MacGuestRequest {
+  version : Int32
+  server : String
+  allow_http : Bool
+  administrator : Bool
+  assignment : @protocol.Assignment
+  token : String
+}
+
+///|
 fn valid_vm_image(image : String) -> Bool {
   if image.strip_prefix("local:") is Some(name) {
     return !["", ".", ".."].contains(name.to_owned()) &&
@@ -236,23 +279,7 @@ async fn run_tart_worker(
           "health",
         ]),
       )
-      guard result is Object(fields) &&
-        fields.get("version") is Some(Number(1, ..)) &&
-        fields.get("os") is Some(String("macos")) &&
-        fields.get("arch") is Some(String("arm64")) &&
-        fields.get("clean") is Some(True) &&
-        (fields.get("administrator") is Some(True)) == base.macos_vm &&
-        fields.get("runtime") is Some(Number(1, ..)) else {
-        raise InvalidConfiguration(
-          "Mac guest is not a clean execution environment",
-        )
-      }
-      if base.macos_vm {
-        guard fields.get("product_version") is Some(String(version)) &&
-          version.has_prefix("15.") else {
-          raise InvalidConfiguration("The macOS ASG guest must run macOS 15.")
-        }
-      }
+      MacGuestHealth::validate(result, managed=base.macos_vm)
     }
     run_backend_worker(base, token, {
       os: "macos",
@@ -378,14 +405,14 @@ async fn run_tart_worker(
           assignment.has_valid_numbers() else {
           raise InvalidConfiguration("Invalid Mac assignment")
         }
-        let payload : Json = {
-          "version": 1,
-          "server": current.runner_server,
-          "allow_http": current.allow_http,
-          "administrator": base.macos_vm,
-          "assignment": ToJson::to_json(assignment),
-          "token": credential,
-        }
+        let payload : Json = ToJson::to_json(MacGuestRequest::{
+          version: 1,
+          server: current.runner_server,
+          allow_http: current.allow_http,
+          administrator: base.macos_vm,
+          assignment,
+          token: credential,
+        })
         let (stdin, writer) = @process.write_to_process()
         defer writer.close()
         let (stdout, output) = @process.read_from_process()
@@ -437,9 +464,15 @@ async fn run_tart_worker(
                 "Mac guest failed before completion: " + reason,
               )
             }
-            guard (code == 0 || code == 1) &&
-              report is Object(fields) &&
-              fields.get("reported") is Some(True) else {
+            let completion : @protocol.RunnerCompletion = @json.from_json(
+              report,
+            ) catch {
+              _ =>
+                raise InvalidConfiguration(
+                  "Mac guest returned an invalid completion",
+                )
+            }
+            guard (code == 0 || code == 1) && completion.reported else {
               raise InvalidConfiguration("Mac guest did not report completion")
             }
           })

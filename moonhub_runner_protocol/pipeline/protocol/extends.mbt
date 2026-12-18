@@ -13,10 +13,10 @@ pub extend VersionRequest with ToJson::{to_json}
 pub extend VersionRequest with @json.FromJson::{from_json}
 
 ///|
-pub extend StartRequest with ToJson::{to_json}
+pub extend ExecutionRequest with ToJson::{to_json}
 
 ///|
-pub extend StartRequest with @json.FromJson::{from_json}
+pub extend ExecutionRequest with @json.FromJson::{from_json}
 
 ///|
 pub extend StepRequest with @debug.Debug::{to_repr}
@@ -85,15 +85,6 @@ pub extend StepPlan with ToJson::{to_json}
 pub extend StepPlan with @json.FromJson::{from_json}
 
 ///|
-pub extend LogChunk with @debug.Debug::{to_repr}
-
-///|
-pub extend LogChunk with ToJson::{to_json}
-
-///|
-pub extend LogChunk with @json.FromJson::{from_json}
-
-///|
 pub extend SecretRequest with ToJson::{to_json}
 
 ///|
@@ -116,12 +107,6 @@ pub extend ArtifactRuntime with ToJson::{to_json}
 
 ///|
 pub extend ArtifactRuntime with @json.FromJson::{from_json}
-
-///|
-pub extend OidcRuntimeRequest with ToJson::{to_json}
-
-///|
-pub extend OidcRuntimeRequest with @json.FromJson::{from_json}
 
 ///|
 pub extend OidcRuntime with ToJson::{to_json}

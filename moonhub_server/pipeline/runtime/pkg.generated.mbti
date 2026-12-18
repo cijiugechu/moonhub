@@ -2,13 +2,13 @@
 package "hackwaly/moonhub_server/pipeline/runtime"
 
 import {
-  "hackwaly/moonhub_runner_protocol/pipeline/environment",
   "hackwaly/moonhub_runner_protocol/pipeline/protocol",
   "hackwaly/moonhub_server/database",
   "hackwaly/moonhub_server/pipeline/workflow",
   "hackwaly/moonhub_server/repository",
   "hackwaly/moonhub_shared/api/v1",
   "hackwaly/moonhub_shared/domain",
+  "hackwaly/moonhub_shared/environment",
   "moonbitlang/async",
   "moonbitlang/core/debug",
   "moonbitlang/core/json",
@@ -29,7 +29,7 @@ pub async fn dependency_grants(@database.Database, @domain.CurrentUser, @domain.
 
 pub async fn get_run(@database.Database, @domain.CurrentUser, @domain.RepoId, Int64) -> Run
 
-pub async fn insert_run_snapshot(@database.DbTransaction, Int64, Int64, String, String, String, String, String, String, @workflow.Workflow, definition_version? : Int32, context? : @workflow.RunContext?, event_id? : Int64, workflow_event_id? : Int64, merge_check_id? : Int64, merge_group_id? : Int64, capture_variables? : Bool, rerun_source? : Int64, failed_only? : Bool, use_saved_runner? : Bool, now? : Int64) -> Run
+pub async fn insert_run_snapshot(@database.DbTransaction, Int64, Int64, String, String, String, String, String, String, @workflow.Workflow, definition_version? : Int32, context? : @v1.RunContext?, event_id? : Int64, workflow_event_id? : Int64, merge_check_id? : Int64, merge_group_id? : Int64, capture_variables? : Bool, rerun_source? : Int64, failed_only? : Bool, use_saved_runner? : Bool, now? : Int64) -> Run
 
 pub async fn job_deployments(@database.Database, @domain.CurrentUser, @domain.RepoId, Int64) -> Array[JobDeployment]
 
@@ -51,13 +51,17 @@ pub async fn live_attempt(@database.DbReadSnapshot, Int64, String, Int64) -> Liv
 
 pub async fn merge_check_context(@database.Database, @domain.CurrentUser, @domain.RepoId, Int64) -> MergeCheckContext?
 
+pub fn push_event(String, String, String, String) -> Map[String, @json.Json]
+
+pub fn release_event(String, String, @repository.PublishedRelease, published~ : Bool) -> Map[String, @json.Json]
+
 pub async fn require_run_author(@database.Database, @domain.CurrentUser, @domain.RepoId) -> @repository.RepositoryScope
 
 pub async fn rerun_environment_change(@database.DbReadSnapshot, Int64) -> RerunEnvironmentChange
 
 pub async fn run_attempts(@database.Database, @domain.CurrentUser, @domain.RepoId, Int64) -> Array[Run]
 
-pub fn run_event_ref(@workflow.RunContext?, String, mr_number? : Int64?) -> String
+pub fn run_event_ref(@v1.RunContext?, String, mr_number? : Int64?) -> String
 
 pub let running_attempt_sql : String
 
@@ -86,7 +90,7 @@ pub(all) suberror ExecutionError {
 }
 
 // Types and methods
-#derive(Eq, @debug.Debug)
+#derive(Eq, @debug.Debug, @json.FromJson, @json.ToJson)
 pub(all) struct CheckOutput {
   title : String
   summary : String
@@ -134,7 +138,7 @@ pub struct CommitWorkflowRun {
 pub struct Coordinator {
   // private fields
 }
-pub async fn Coordinator::api_runtime(Self, Int64, String, @protocol.OidcRuntimeRequest) -> @protocol.ApiRuntime
+pub async fn Coordinator::api_runtime(Self, Int64, String, @protocol.ExecutionRequest) -> @protocol.ApiRuntime
 pub async fn Coordinator::append_log(Self, Int64, String, @protocol.LogRequest) -> @protocol.LeaseState
 pub async fn Coordinator::arm_ci_worker(Self, String, String, Int64, Int64) -> Unit
 pub async fn Coordinator::authenticate_attempt(Self, Int64, String) -> Unit
@@ -144,7 +148,7 @@ pub async fn Coordinator::claim(Self, String, @protocol.ClaimRequest) -> @protoc
 pub async fn Coordinator::complete(Self, Int64, String, @protocol.CompleteRequest) -> @protocol.LeaseState
 pub async fn Coordinator::create_provider(Self, @domain.CurrentUser, String, String, Array[String], Array[@domain.RepoId], scope? : ProviderScope) -> Provider
 pub async fn Coordinator::delete_deployment_environment(Self, @domain.CurrentUser, @domain.RepoId, String, Int64, expected_environment_id? : Int64) -> Unit
-pub async fn Coordinator::dependency_runtime(Self, Int64, String, @protocol.OidcRuntimeRequest) -> @protocol.ApiRuntime
+pub async fn Coordinator::dependency_runtime(Self, Int64, String, @protocol.ExecutionRequest) -> @protocol.ApiRuntime
 pub async fn Coordinator::dependency_source(Self, String, String, String, String, Bool) -> (String, Bytes)
 pub async fn Coordinator::drain_worker(Self, String, Int64) -> Unit
 pub async fn Coordinator::ensure_provider(Self, @domain.CurrentUser, String, String, Array[String], Array[@domain.RepoId], scope? : ProviderScope?, preserve_existing? : Bool) -> Provider
@@ -159,7 +163,7 @@ pub async fn Coordinator::private_action_archive(Self, String, String, String, d
 pub async fn Coordinator::provider_control(Self, @domain.CurrentUser, Int64) -> ProviderControl
 pub async fn Coordinator::queue_reasons(Self, @domain.CurrentUser, @domain.RepoId, Int64) -> Map[String, QueueReason]
 pub async fn Coordinator::read_display(Self, @domain.CurrentUser, @domain.RepoId, Int64) -> RunDisplay
-pub async fn Coordinator::read_log_page(Self, @domain.CurrentUser, @domain.RepoId, Int64, Int64, after? : Int64) -> LogPage
+pub async fn Coordinator::read_log_page(Self, @domain.CurrentUser, @domain.RepoId, Int64, Int64, after? : Int64) -> @v1.LogPage
 pub async fn Coordinator::read_report(Self, @domain.CurrentUser, @domain.RepoId, Int64, Int64) -> @protocol.JobReport
 pub async fn Coordinator::read_source(Self, String, Int64, String) -> Bytes
 pub async fn Coordinator::read_steps(Self, @domain.CurrentUser, @domain.RepoId, Int64, Int64) -> Array[@protocol.StepState]
@@ -177,7 +181,7 @@ pub async fn Coordinator::save_runner_group(Self, @domain.CurrentUser, String, I
 pub async fn Coordinator::set_provider_labels(Self, @domain.CurrentUser, Int64, Array[String]) -> Unit
 pub async fn Coordinator::set_provider_paused(Self, @domain.CurrentUser, Int64, Bool) -> Unit
 pub async fn Coordinator::set_provider_scope(Self, @domain.CurrentUser, Int64, ProviderScope, Array[@domain.RepoId]) -> Unit
-pub async fn Coordinator::source_runtime(Self, Int64, String, @protocol.OidcRuntimeRequest) -> @protocol.ApiRuntime
+pub async fn Coordinator::source_runtime(Self, Int64, String, @protocol.ExecutionRequest) -> @protocol.ApiRuntime
 pub async fn Coordinator::start(Self, Int64, String, Int32, execution_id? : String) -> @protocol.LeaseState
 pub fn Coordinator::start_lease_worker(Self, @async.TaskGroup[Unit]) -> Unit
 pub async fn Coordinator::step_secrets(Self, Int64, String, @protocol.SecretRequest) -> @protocol.SecretResponse
@@ -265,15 +269,6 @@ pub struct LiveAttempt {
   // private fields
 }
 pub fn LiveAttempt::job(Self) -> @workflow.Job raise
-
-#derive(@debug.Debug)
-pub struct LogPage {
-  chunks : Array[@protocol.LogChunk]
-  next_cursor : String
-  has_more : Bool
-  complete : Bool
-}
-pub fn LogPage::to_repr(Self) -> @debug.Repr
 
 pub struct MergeCheckContext {
   number : Int64
@@ -383,7 +378,7 @@ pub struct Run {
   definition_version : Int32
   workflow_source : String
   definition : @workflow.Workflow
-  context : @workflow.RunContext?
+  context : @v1.RunContext?
   state : RunState
   conclusion : @v1.JobConclusion?
   created_at : String

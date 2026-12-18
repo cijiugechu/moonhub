@@ -3,7 +3,7 @@ pub async fn Coordinator::api_runtime(
   self : Coordinator,
   id : Int64,
   token : String,
-  request : @protocol.OidcRuntimeRequest,
+  request : @protocol.ExecutionRequest,
 ) -> @protocol.ApiRuntime {
   check_version(request.version)
   self.authenticate_attempt(id, token)
@@ -111,7 +111,7 @@ pub async fn Coordinator::job_api_access_hash(
           "SELECT merge_check_id,context_json FROM pipeline_run WHERE id=?",
           params=[row.run_id],
         )
-        let context : @workflow.RunContext = @workflow.RunContext::parse(
+        let context : @workflow.RunContext = @workflow.parse_run_context(
           (run.get_name("context_json") : String?).unwrap_or("{}"),
         )
         if permission == "git:write" {
